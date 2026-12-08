@@ -1,3 +1,5 @@
+import { popupAction } from "./behavior-events.js";
+
 export class SessionReplayer {
   constructor(options = {}) {
     this.iframe = options.iframe;
@@ -5,6 +7,7 @@ export class SessionReplayer {
     this.onProgress = options.onProgress || (() => {});
     this.currentTime = 0;
     this.timeline = [];
+    this.pendingSeek = null;
     this.applyMutationEvents = Boolean(options.applyMutationEvents);
     this.executePageScripts = Boolean(options.executePageScripts);
 
@@ -121,6 +124,7 @@ export class SessionReplayer {
 
     this.stop();
     this.payload = payload;
+    this.timeline = [];
     this.currentTime = 0;
     this.currentIndex = 0;
     this.onStatus(`Replay loaded. events=${payload.events.length}`);
@@ -222,7 +226,8 @@ export class SessionReplayer {
           if (!event || Number(event.timeOffsetMs) > timeOffsetMs) {
             this.currentTime = timeOffsetMs;
             this.onProgress(timeOffsetMs);
-            resolve();
+            this.pendingSeek = null;
+            resolve(true);
             return;
           }
           this.currentIndex += 1;
@@ -230,10 +235,13 @@ export class SessionReplayer {
         };
         next();
       });
+      this.pendingSeek = resolve;
     });
   }
 
   stop() {
+    this.cancelPendingSeek();
+    if (this.iframe) this.iframe.onload = null;
     this.isPlaying = false;
     this.currentIndex = 0;
 
@@ -243,6 +251,11 @@ export class SessionReplayer {
     }
 
     this.onStatus("Replay stopped.");
+  }
+
+  cancelPendingSeek() {
+    if (this.pendingSeek) this.pendingSeek(false);
+    this.pendingSeek = null;
   }
 
   setViewport(viewport) {
@@ -328,6 +341,7 @@ export class SessionReplayer {
   }
 
   renderSnapshot(rawHtml, baseUrl, iframeSummary = [], onReady) {
+    this.cancelPendingSeek();
     if (!this.iframe) {
       throw new Error("iframe is required");
     }
@@ -341,6 +355,12 @@ export class SessionReplayer {
     this.iframe.onload = () => {
       const doc = this.iframe && this.iframe.contentDocument;
       if (doc) {
+        // Recorded clicks can activate a submit button even with page scripts disabled.
+        // Keep the replay document in place, while allowing native dialog close buttons.
+        doc.addEventListener("submit", (event) => {
+          const method = event.submitter?.getAttribute("formmethod") ?? event.target.method;
+          if (method?.toLowerCase() !== "dialog") event.preventDefault();
+        }, true);
         restoreIframeSources(doc, iframeSummary, replayBaseUrl);
       }
       this.updateViewportScale();
@@ -659,13 +679,13 @@ function applyInteractionEvent(doc, data, options = {}) {
     return;
   }
 
-  if (eventType === "view_state") {
+  if (eventType === "page" || eventType === "view_state") {
     applyViewStateEvent(doc, data);
     return;
   }
 
-  if (eventType === "dialog_open" || eventType === "dialog_close") {
-    applyDialogEvent(doc, data, eventType);
+  if (eventType === "pop" || eventType === "dialog_open" || eventType === "dialog_close") {
+    applyDialogEvent(doc, data);
     return;
   }
 
@@ -680,10 +700,11 @@ function applyInteractionEvent(doc, data, options = {}) {
   }
 
   if (eventType === "input" || eventType === "change") {
-    if ("value" in target && data.value !== null && data.value !== undefined) {
+    if (typeof data.checked === "boolean") target.checked = data.checked;
+    else if ("value" in target && data.value !== null && data.value !== undefined) {
       target.value = data.value;
     }
-    dispatchInputLikeEvent(doc, target, eventType);
+    dispatchInputLikeEvent(doc, target, data.action === "change" ? "change" : eventType);
     return;
   }
 
@@ -711,18 +732,18 @@ function applyInteractionEvent(doc, data, options = {}) {
   }
 }
 
-function applyDialogEvent(doc, data, eventType) {
+function applyDialogEvent(doc, data) {
   const target = queryPath(doc, data && data.target);
   if (!target || !isDialogNode(target, doc)) {
     return;
   }
 
-  if (eventType === "dialog_open") {
+  if (popupAction(data) === "open") {
     openReplayDialog(target, data);
     return;
   }
 
-  closeReplayDialog(target, data);
+  if (popupAction(data) === "close") closeReplayDialog(target, data);
 }
 
 function openReplayDialog(target, data = {}) {

@@ -20,6 +20,11 @@ Reference/
 history/
 workflow/
 work_concept/
+back-up/
+version/
+ReactFlow_Ref/
+artifacts/
+Test/
 
 # OS files
 .DS_Store

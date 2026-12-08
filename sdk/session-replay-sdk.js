@@ -4,17 +4,9 @@
   var POST_RETRY_ATTEMPTS = 3;
   var POST_RETRY_BASE_DELAY_MS = 350;
   var currentScript = document.currentScript;
-  var DEFAULT_ENABLED_EVENTS = {
-    click: true,
-    input: true,
-    change: true,
-    submit: true,
-    scroll: true,
-    navigation: true,
-    dialog: true,
-    mutation: true,
-    mousemove: false
-  };
+  var DEFAULT_ENABLED_EVENTS = { page: true, click: true, scroll: true, pop: true, input: true };
+  var BUTTON_SELECTOR = 'button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"], input[type="image"]';
+  var eventSettings = readData("enabledEvents", "page,click,scroll,pop,input").split(",");
   var defaults = {
     projectId: readData("projectId", "demo-project"),
     userId: readData("userId", ""),
@@ -24,12 +16,14 @@
     maxEvents: Number(readData("maxEvents", 20000)) || 20000,
     sessionName: readData("sessionName", ""),
     maskAllInputs: readData("maskAllInputs", "true") !== "false",
-    enabledEvents: parseEnabledEvents(readData("enabledEvents", "click,input,change,submit,scroll,navigation,dialog,mutation")),
+    enabledEvents: normalizeEnabledEvents(eventSettings),
+    collectMutations: legacyMutationSetting(eventSettings, true),
     blockSelectors: [".sr-block", "[data-sr-block='true']", "[data-private='true']", "[data-sensitive='true']"],
     maskTextSelectors: [".sr-mask", "[data-sr-mask='true']", "[data-clarity-mask='true']", "[data-rr-mask='true']"]
   };
 
   var config = merge({}, defaults);
+  var behaviorListeners = new Set();
   var state = {
     sessionId: "",
     startedAt: 0,
@@ -55,11 +49,9 @@
       blockedMutations: 0,
       truncatedMutationHtml: 0
     },
-    lastByType: {
-      scroll: 0,
-      input: 0,
-      mousemove: 0
-    }
+    lastHref: "",
+    pendingInputs: new WeakMap(),
+    lastByType: { scroll: 0 }
   };
 
   var api = {
@@ -73,6 +65,10 @@
     configure: configure,
     track: track,
     previewCollection: previewCollection,
+    onBehaviorEvent: function onBehaviorEvent(listener) {
+      behaviorListeners.add(listener);
+      return function unsubscribe() { behaviorListeners.delete(listener); };
+    },
     setEnabledEvents: function setEnabledEvents(events) {
       return configure({ enabledEvents: events }).enabledEvents;
     },
@@ -127,6 +123,7 @@
       return clone(config);
     }
     config = merge(config, options);
+    config.collectMutations = legacyMutationSetting(options.enabledEvents, config.collectMutations);
     config.collectIntervalMs = Math.max(1000, Number(config.collectIntervalMs) || defaults.collectIntervalMs);
     config.maxBatchSize = Math.max(1, Number(config.maxBatchSize) || defaults.maxBatchSize);
     config.maxEvents = Math.max(1000, Number(config.maxEvents) || defaults.maxEvents);
@@ -141,7 +138,7 @@
     return clone(config);
   }
 
-  function start() {
+  function start(initialPage) {
     if (state.isRecording) {
       return state.sessionId;
     }
@@ -155,6 +152,9 @@
       state.sequence = 0;
       state.droppedEventCount = 0;
       resetRedactionStats();
+      state.lastByType.scroll = 0;
+      state.pendingInputs = new WeakMap();
+      state.lastHref = location.href;
       postJson("/api/replay/sessions/start", buildSessionMeta()).catch(noop);
       record("snapshot", {
         reason: "initial",
@@ -163,6 +163,7 @@
         iframeSummary: getIframeSummary(),
         html: getSnapshotHtml()
       });
+      track("page", merge({ href: location.href, title: document.title }, initialPage));
     }
 
     state.isRecording = true;
@@ -170,9 +171,7 @@
     record("meta", { action: "recording_started" });
 
     attachListeners();
-    if (isEventEnabled("navigation")) {
-      patchHistory();
-    }
+    patchHistory();
     syncMutationObserver();
     state.flushTimer = global.setInterval(function onFlushTimer() {
       flush().catch(noop);
@@ -268,6 +267,7 @@
           maxBatchSize: config.maxBatchSize,
           collectIntervalMs: config.collectIntervalMs
         },
+        collectMutations: config.collectMutations,
         enabledEvents: config.enabledEvents
       },
       redactionStats: state.redactionStats,
@@ -306,11 +306,11 @@
       return;
     }
 
-    if (type === "mutation" && !isEventEnabled("mutation")) {
+    if (type === "mutation" && !config.collectMutations) {
       return;
     }
 
-    if (type === "event" && data && data.eventType && !isReplayEventEnabled(data.eventType)) {
+    if (type === "event" && !isEventEnabled(data.eventType)) {
       return;
     }
 
@@ -321,6 +321,16 @@
 
     var now = Date.now();
     state.queue.push(buildRecord(type, data, ++state.sequence, now, now - state.startedAt));
+    if (type === "event" && behaviorListeners.size) {
+      // Observe accepted events without passing input values or a mutable queued record.
+      var summary = Object.freeze({
+        at: now, eventType: data.eventType, action: data.action || "", target: data.target || "",
+        title: data.title || "", text: data.eventType === "click" ? data.text : ""
+      });
+      behaviorListeners.forEach(function notify(listener) {
+        try { listener(summary); } catch (_error) { /* A display error must not interrupt collection. */ }
+      });
+    }
 
     if (state.queue.length >= config.maxBatchSize) {
       flush().catch(noop);
@@ -331,12 +341,9 @@
     add(document, "click", handleClick, true);
     add(document, "input", handleInputLike, true);
     add(document, "change", handleInputLike, true);
-    add(document, "submit", handleSubmit, true);
     add(document, "scroll", handleScroll, true);
-    add(document, "mousemove", handleMouseMove, true);
     add(global, "hashchange", handleNavigation, true);
     add(global, "popstate", handleNavigation, true);
-    add(document, "visibilitychange", handleNavigation, true);
     add(global, "pagehide", handlePageHide, true);
     add(document, "close", handleDialogClose, true);
     patchDialogMethods();
@@ -366,37 +373,35 @@
       return;
     }
 
-    record("event", buildClickData(event));
-
-    var anchor = event.target && event.target.closest ? event.target.closest("a[href]") : null;
-    if (anchor && isEventEnabled("navigation")) {
-      record("event", {
-        eventType: "navigation_intent",
-        target: getNodePath(anchor),
-        href: anchor.href,
-        pathname: anchor.pathname,
-        hash: anchor.hash,
-        sameOrigin: anchor.origin === location.origin
-      });
-    }
+    var button = findButton(event.target);
+    if (button) record("event", buildClickData(event, button));
   }
 
-  function buildClickData(event) {
+  function findButton(target) {
+    return target && target.closest ? target.closest(BUTTON_SELECTOR) : null;
+  }
+
+  function buildClickData(event, button) {
     var view = event.view || global;
     return {
       eventType: "click",
-      target: getNodePath(event.target),
+      target: getNodePath(button),
       x: event.clientX,
       y: event.clientY,
       viewportWidth: view.innerWidth,
       viewportHeight: view.innerHeight,
       button: event.button,
-      text: getMaskedText(event.target)
+      text: getMaskedText(button)
     };
   }
 
   function buildTrackData(eventType, data) {
-    return merge({ eventType: String(eventType || "custom") }, data || {});
+    var aliases = { view_state: "page", change: "input", dialog_open: "pop", dialog_close: "pop" };
+    var detail = merge({}, data);
+    if (eventType === "dialog_open" || eventType === "dialog_close") detail.action = eventType === "dialog_open" ? "open" : "close";
+    if (eventType === "change") detail.action = "change";
+    detail.eventType = Object.prototype.hasOwnProperty.call(aliases, eventType) ? aliases[eventType] : eventType;
+    return detail;
   }
 
   function buildRecord(type, data, id, at, timeOffsetMs) {
@@ -408,56 +413,52 @@
   function previewCollection(options) {
     options = options || {};
     var eventType = options.eventType || "click";
-    if (!isReplayEventEnabled(eventType)) return { collectible: false, reason: "이 세션의 수집 설정에서 해당 이벤트가 비활성화되어 있습니다." };
+    var detail = buildTrackData(eventType, options.data);
+    if (!isEventEnabled(detail.eventType)) return { collectible: false, reason: "이 세션의 수집 설정에서 해당 이벤트가 비활성화되어 있습니다." };
     if (options.target && shouldSkipNode(options.target)) return { collectible: false, reason: "개인정보 보호 정책으로 수집이 제외된 요소입니다." };
+    var button = findButton(options.target);
+    if (eventType === "click" && !button) return { collectible: false, reason: "버튼을 선택해 주세요." };
     var data = eventType === "click" ? buildClickData({
       target: options.target, view: options.target && options.target.ownerDocument.defaultView,
       clientX: "<클릭 시 X 좌표>", clientY: "<클릭 시 Y 좌표>", button: 0
-    }) : buildTrackData(eventType, options.data);
+    }, button) : detail;
     return { collectible: true, log: buildRecord("event", data, "<수집 시 이벤트 순번>", "<수집 시각: epoch ms>", "<세션 시작 후 경과 ms>") };
   }
 
   function handleInputLike(event) {
-    if (!isEventEnabled(event.type)) {
-      return;
-    }
-
-    if (shouldDebounce(event.type, 120)) {
-      return;
-    }
+    if (!isEventEnabled("input")) return;
     if (shouldSkipNode(event.target)) {
       state.redactionStats.blockedNodeEvents += 1;
       return;
     }
 
     var raw = getInputValue(event.target, false);
-    var masked = getInputValue(event.target, config.maskAllInputs);
+    var masked = getInputValue(event.target, config.maskAllInputs || isSensitiveNode(event.target) || event.target.type === "password");
+    var checked = /^(checkbox|radio)$/.test(event.target.type) ? event.target.checked : undefined;
+    var signature = JSON.stringify([masked, checked]);
+    if (event.type === "change") {
+      var duplicate = state.pendingInputs.get(event.target) === signature;
+      state.pendingInputs.delete(event.target);
+      if (duplicate) return;
+    } else {
+      state.pendingInputs.set(event.target, signature);
+    }
     if (raw !== masked) {
       state.redactionStats.maskedInputEvents += 1;
     }
 
     record("event", {
-      eventType: event.type,
+      eventType: "input",
+      action: event.type,
       target: getNodePath(event.target),
+      checked: checked,
       value: masked
-    });
-  }
-
-  function handleSubmit(event) {
-    if (!isEventEnabled("submit")) {
-      return;
-    }
-
-    record("event", {
-      eventType: "submit",
-      target: getNodePath(event.target),
-      prevented: event.defaultPrevented
     });
   }
 
   function handleDialogClose(event) {
     var target = event && event.target;
-    if (!isDialogElement(target) || !isEventEnabled("dialog")) {
+    if (!isDialogElement(target) || !isEventEnabled("pop")) {
       return;
     }
     recordDialogEvent(target, "dialog_close", {
@@ -466,7 +467,7 @@
   }
 
   function handleScroll(event) {
-    if (!isEventEnabled("scroll")) {
+    if (!isEventEnabled("scroll") || shouldSkipNode(event.target)) {
       return;
     }
 
@@ -483,55 +484,14 @@
     });
   }
 
-  function handleMouseMove(event) {
-    if (!isEventEnabled("mousemove")) {
-      return;
-    }
-
-    if (shouldDebounce("mousemove", 80)) {
-      return;
-    }
-
-    if (shouldSkipNode(event.target)) {
-      state.redactionStats.blockedNodeEvents += 1;
-      return;
-    }
-
-    record("event", {
-      eventType: "mousemove",
-      target: getNodePath(event.target),
-      x: event.clientX,
-      y: event.clientY,
-      viewportWidth: global.innerWidth,
-      viewportHeight: global.innerHeight
-    });
-  }
-
-  function handleNavigation(event) {
-    if (!isEventEnabled("navigation")) {
-      return;
-    }
-
-    record("event", {
-      eventType: event.type,
-      href: location.href,
-      pathname: location.pathname + location.search,
-      hash: location.hash,
-      visibilityState: document.visibilityState
-    });
+  function handleNavigation() {
+    var href = location.href;
+    if (href === state.lastHref) return;
+    state.lastHref = href;
+    track("page", { href: href, title: document.title });
   }
 
   function handlePageHide() {
-    if (isEventEnabled("navigation")) {
-      record("event", {
-        eventType: "pagehide",
-        href: location.href,
-        pathname: location.pathname + location.search,
-        hash: location.hash,
-        visibilityState: document.visibilityState
-      });
-    }
-
     var batch = state.queue.splice(0);
     if (batch.length && navigator.sendBeacon) {
       var payload = JSON.stringify({
@@ -570,27 +530,13 @@
 
     history.pushState = function patchedPushState(data, title, url) {
       var result = state.originalPushState.apply(history, arguments);
-      if (isEventEnabled("navigation")) {
-        record("event", {
-          eventType: "history_pushstate",
-          href: location.href,
-          targetUrl: url ? new URL(url, location.href).href : location.href,
-          state: safeJson(data)
-        });
-      }
+      handleNavigation();
       return result;
     };
 
     history.replaceState = function patchedReplaceState(data, title, url) {
       var result = state.originalReplaceState.apply(history, arguments);
-      if (isEventEnabled("navigation")) {
-        record("event", {
-          eventType: "history_replacestate",
-          href: location.href,
-          targetUrl: url ? new URL(url, location.href).href : location.href,
-          state: safeJson(data)
-        });
-      }
+      handleNavigation();
       return result;
     };
 
@@ -609,7 +555,7 @@
   }
 
   function attachMutationObserver() {
-    if (!isEventEnabled("mutation") || !global.MutationObserver || state.mutationObserver) {
+    if (!config.collectMutations || !global.MutationObserver || state.mutationObserver) {
       return;
     }
 
@@ -652,7 +598,7 @@
   }
 
   function syncMutationObserver() {
-    if (isEventEnabled("mutation")) {
+    if (config.collectMutations) {
       attachMutationObserver();
     } else {
       detachMutationObserver();
@@ -670,8 +616,9 @@
 
     if (state.originalDialogShow) {
       proto.show = function patchedDialogShow() {
+        var wasOpen = this.open;
         var result = state.originalDialogShow.apply(this, arguments);
-        recordDialogEvent(this, "dialog_open", {
+        if (!wasOpen) recordDialogEvent(this, "dialog_open", {
           modal: false
         });
         return result;
@@ -680,8 +627,9 @@
 
     if (state.originalDialogShowModal) {
       proto.showModal = function patchedDialogShowModal() {
+        var wasOpen = this.open;
         var result = state.originalDialogShowModal.apply(this, arguments);
-        recordDialogEvent(this, "dialog_open", {
+        if (!wasOpen) recordDialogEvent(this, "dialog_open", {
           modal: true
         });
         return result;
@@ -710,7 +658,7 @@
   }
 
   function recordDialogEvent(dialog, eventType, extra) {
-    if (!state.isRecording || !isEventEnabled("dialog") || !isDialogElement(dialog)) {
+    if (!state.isRecording || !isEventEnabled("pop") || !isDialogElement(dialog)) {
       return;
     }
     if (shouldSkipNode(dialog)) {
@@ -719,7 +667,8 @@
     }
 
     record("event", merge({
-      eventType: eventType,
+      eventType: "pop",
+      action: eventType === "dialog_open" ? "open" : "close",
       target: getNodePath(dialog),
       dialogId: dialog.id || "",
       open: Boolean(dialog.open),
@@ -860,7 +809,10 @@
     if (!target || !target.textContent) {
       return "";
     }
-    return isSensitiveNode(target) ? "[redacted]" : String(target.textContent).trim().slice(0, 80);
+    var sensitiveChild = config.maskTextSelectors.concat(config.blockSelectors).some(function contains(selector) {
+      try { return Boolean(target.querySelector && target.querySelector(selector)); } catch (_error) { return false; }
+    });
+    return isSensitiveNode(target) || sensitiveChild ? "[redacted]" : String(target.textContent).trim().slice(0, 80);
   }
 
   function maskValue(value) {
@@ -939,6 +891,7 @@
           blockSelectors: config.blockSelectors,
           maskTextSelectors: config.maskTextSelectors
         },
+        collectMutations: config.collectMutations,
         enabledEvents: config.enabledEvents
       }
     };
@@ -1037,14 +990,6 @@
     return "sr_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2);
   }
 
-  function safeJson(value) {
-    try {
-      return JSON.parse(JSON.stringify(value));
-    } catch (_error) {
-      return null;
-    }
-  }
-
   function delay(ms) {
     return new Promise(function delayResolve(resolve) {
       global.setTimeout(resolve, ms);
@@ -1086,50 +1031,38 @@
     return fallback.slice();
   }
 
-  function parseEnabledEvents(value) {
-    if (!value) {
-      return clone(DEFAULT_ENABLED_EVENTS);
+  function legacyMutationSetting(value, fallback) {
+    if (Array.isArray(value)) {
+      value = value.map(function trim(key) { return String(key).trim(); });
+      var legacy = value.some(function oldSetting(key) { return ["mutation", "navigation", "dialog", "change", "submit", "mousemove"].includes(key); });
+      if (legacy) return value.includes("mutation");
+    } else if (value && value.mutation !== undefined) {
+      return Boolean(value.mutation);
     }
-    return normalizeEnabledEvents(String(value).split(","));
+    return fallback;
   }
 
   function normalizeEnabledEvents(value) {
-    var normalized = clone(DEFAULT_ENABLED_EVENTS);
+    var flags = clone(DEFAULT_ENABLED_EVENTS);
     if (Array.isArray(value)) {
-      Object.keys(normalized).forEach(function disableAll(key) {
-        normalized[key] = false;
+      var keys = value.map(function trim(name) { return String(name).trim(); });
+      Object.keys(flags).forEach(function select(key) { flags[key] = keys.includes(key); });
+      if (keys.includes("navigation")) flags.page = true;
+      if (keys.includes("dialog")) flags.pop = true;
+      if (keys.includes("change")) flags.input = true;
+    } else if (value && typeof value === "object") {
+      Object.keys(flags).forEach(function assign(key) {
+        if (value[key] !== undefined) flags[key] = Boolean(value[key]);
       });
-      value.forEach(function enableEvent(name) {
-        var key = String(name || "").trim();
-        if (key && Object.prototype.hasOwnProperty.call(normalized, key)) {
-          normalized[key] = true;
-        }
-      });
-      return normalized;
+      if (value.page === undefined && value.navigation !== undefined) flags.page = Boolean(value.navigation);
+      if (value.pop === undefined && value.dialog !== undefined) flags.pop = Boolean(value.dialog);
+      if (value.change !== undefined) flags.input = Boolean(value.input || value.change);
     }
-
-    if (value && typeof value === "object") {
-      Object.keys(normalized).forEach(function assignEvent(key) {
-        if (value[key] !== undefined) {
-          normalized[key] = Boolean(value[key]);
-        }
-      });
-    }
-    return normalized;
+    return flags;
   }
 
   function isEventEnabled(name) {
-    return Boolean(config.enabledEvents && config.enabledEvents[name]);
-  }
-
-  function isReplayEventEnabled(eventType) {
-    if (["view_state", "navigation_intent", "hashchange", "popstate", "visibilitychange", "pagehide", "history_pushstate", "history_replacestate"].indexOf(eventType) >= 0) {
-      return isEventEnabled("navigation");
-    }
-    if (["dialog_open", "dialog_close"].indexOf(eventType) >= 0) {
-      return isEventEnabled("dialog");
-    }
-    return isEventEnabled(eventType);
+    return Object.prototype.hasOwnProperty.call(DEFAULT_ENABLED_EVENTS, name) && Boolean(config.enabledEvents[name]);
   }
 
   function cssEscape(value) {

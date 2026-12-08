@@ -77,7 +77,7 @@ test('single-session mode needs no screen selection and never includes another s
   const store = { getSession: async id => ({ id }), getPayload: async () => payload, listSessions: () => { throw new Error('must not scan all'); } };
   const result = await analyzeCohort(store, single);
   assert.equal(result.summary.matchedSessions, 1);
-  assert.equal(result.summary.matchedEvents, 4);
+  assert.equal(result.summary.matchedEvents, 3);
   assert.equal(result.sessions[0].id, 'one');
   assert.throws(() => validateCriteria({ mode: 'session', scope: 'all' }), /현재 세션/);
 });
@@ -85,4 +85,19 @@ test('empty or oversized multi-selection cannot fall back to unfiltered analysis
   assert.throws(() => validateCriteria({ scope: 'all', conditions: [] }), /화면/);
   assert.throws(() => validateCriteria({ scope: 'all', conditions: Array(31).fill({ pagePath: '/' }) }), /화면/);
   assert.throws(() => validateCriteria({ scope: 'all', conditions: [{ pagePath: '/', buttons: [{ selectors: [] }] }] }), /버튼/);
+});
+
+test('legacy and current sessions aggregate into the same five behavior types', async () => {
+  const current = { events: [snapshot, ...['page', 'click', 'input', 'scroll', 'pop', 'pop'].map((name, i) =>
+    event(i + 1, name, { href: 'https://bank.test/offer', screenName: 'offer', target: '#join' }))] };
+  const old = { events: [snapshot, ...['history_pushstate', 'click', 'change', 'scroll', 'dialog_open', 'dialog_close',
+    'mousemove', 'submit', 'visibilitychange', 'navigation_intent'].map((name, i) => event(i + 1, name))] };
+  for (const session of [current, old]) {
+    const store = { getSession: () => ({ id: 'test' }), getPayload: () => session };
+    const result = await analyzeCohort(store, { mode: 'session', scope: 'current', sessionId: 'test' });
+    assert.equal(result.summary.matchedEvents, 6);
+    assert.equal(result.summary.interactionEvents, 6);
+    assert.deepEqual(result.summary.perSessionSample[0].summary.byEventType, { page: 1, click: 1, input: 1, scroll: 1, pop: 2 });
+  }
+  assert.deepEqual(matchSession(current, { ...criteria, pagePath: '/offer', screenName: 'offer' }).map(row => row.timeOffsetMs), [2]);
 });

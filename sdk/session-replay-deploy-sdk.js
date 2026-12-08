@@ -18,7 +18,7 @@
     controlIntervalMs: Math.max(1000, Number(readData("controlIntervalMs", DEFAULT_CONTROL_INTERVAL_MS)) || DEFAULT_CONTROL_INTERVAL_MS),
     autoStartRecording: readData("autoStartRecording", "false") === "true",
     maskAllInputs: readData("maskAllInputs", "true") !== "false",
-    enabledEvents: readData("enabledEvents", "click,input,change,submit,scroll,navigation,dialog,mutation")
+    enabledEvents: readData("enabledEvents", "page,click,scroll,pop,input")
   };
 
   if (!config.clientId) {
@@ -199,7 +199,7 @@
       endpointBase: config.endpointBase,
       sessionName: config.sessionName,
       maskAllInputs: config.maskAllInputs,
-      enabledEvents: parseEnabledEvents(config.enabledEvents)
+      enabledEvents: String(config.enabledEvents || "").split(",")
     });
   }
 
@@ -286,30 +286,6 @@
     } catch (_error) {
       return null;
     }
-  }
-
-  function parseEnabledEvents(value) {
-    var output = {
-      click: false,
-      input: false,
-      change: false,
-      submit: false,
-      scroll: false,
-      navigation: false,
-      dialog: false,
-      mutation: false,
-      mousemove: false
-    };
-    String(value || "")
-      .split(",")
-      .map(function trim(item) {
-        return item.trim();
-      })
-      .filter(Boolean)
-      .forEach(function enable(name) {
-        output[name] = true;
-      });
-    return output;
   }
 
   function clone(value) {

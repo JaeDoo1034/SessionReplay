@@ -1,3 +1,5 @@
+import { behaviorLabels, behaviorType } from "/src/behavior-events.js";
+import { EventTimeline } from "./event-timeline.js";
 import { SessionReplayer } from "/src/replayer.js";
 import { analyzeBehavior } from "/src/behavior-analyzer.js";
 
@@ -43,15 +45,26 @@ let currentDetailTab = "timeline";
 let heatmapOverlay = null;
 let loadedSessionCount = 0;
 let loadedSessions = [];
-const pauseButton = document.getElementById("pause-replay");
+const sidebar = document.getElementById("session-sidebar");
+const searchInput = document.getElementById("session-search");
+const moreSessions = document.getElementById("more-sessions");
+const sessionPageSize = 100;
+let nextSessionOffset = 0;
+const placeholder = document.getElementById("player-placeholder");
+const tabs = Array.from(document.querySelectorAll(".inspector-tabs [role=tab]"));
+const timeline = new EventTimeline(seekTo);
+let listRequest = 0;
+let selectionRequest = 0;
+let seekRequest = 0;
 const positionInput = document.getElementById("replay-position");
 const timeOutput = document.getElementById("replay-time");
 const clock = ms => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 function updatePosition(ms = 0) {
   positionInput.value = ms;
   timeOutput.textContent = `${clock(ms)} / ${clock(Number(positionInput.max))}`;
-  pauseButton.textContent = replayer.isPlaying ? "일시정지" : "계속 재생";
-  playButton.textContent = replayer.isPlaying ? "Play OFF" : "Play ON";
+  playButton.textContent = replayer.isPlaying ? "일시정지" : "재생";
+  playButton.setAttribute("aria-label", playButton.textContent);
+  timeline.setPosition(ms, replayer.isPlaying);
   playButton.setAttribute("aria-pressed", String(replayer.isPlaying));
   window.dispatchEvent(new CustomEvent("replay:position", { detail: ms }));
 }
@@ -68,19 +81,71 @@ const replayer = new SessionReplayer({
 window.ReplayDetailBridge = {
   getContext: () => ({ payload: loadedPayload, sessionId: selectedSessionId, frame: replayFrame }),
   pause: () => { replayer.pause(); updatePosition(replayer.currentTime); },
-  seek: async ms => { await replayer.seek(ms); updatePosition(ms); }
+  seek: seekTo
 };
-pauseButton.addEventListener("click", () => {
-  if (replayer.isPlaying) replayer.pause();
-  else if (replayer.currentIndex === 0 || replayer.currentIndex >= replayer.timeline.length) replayer.play({ speed: Number(speedSelect.value || 1) });
-  else replayer.resume();
-  updatePosition(replayer.currentTime);
+
+async function seekTo(ms) {
+  if (!loadedPayload || !replayer.getSnapshotEvent()) return false;
+  const request = ++seekRequest;
+  playButton.disabled = true;
+  try {
+    const completed = await replayer.seek(ms);
+    if (!completed || request !== seekRequest) return false;
+    updatePosition(ms);
+    setStatus(`${clock(ms)} 위치에서 일시정지`);
+    return true;
+  } catch (error) {
+    if (request === seekRequest) setStatus(`재생 위치 이동 실패 · ${error.message}`);
+    return false;
+  } finally {
+    if (request === seekRequest) playButton.disabled = false;
+  }
+}
+
+positionInput.addEventListener("change", () => seekTo(Number(positionInput.value)));
+speedSelect.addEventListener("change", () => { replayer.speed = Number(speedSelect.value); });
+
+function showTab(tab, focus = false) {
+  for (const candidate of tabs) {
+    const active = candidate === tab;
+    candidate.setAttribute("aria-selected", String(active));
+    candidate.tabIndex = active ? 0 : -1;
+    document.getElementById(candidate.getAttribute("aria-controls")).hidden = !active;
+  }
+  if (focus) tab.focus();
+}
+tabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => showTab(tab));
+  tab.addEventListener("keydown", event => {
+    const target = {ArrowRight:(index + 1) % tabs.length, ArrowLeft:(index + tabs.length - 1) % tabs.length, Home:0, End:tabs.length - 1}[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    showTab(tabs[target], true);
+  });
 });
-positionInput.addEventListener("change", async () => {
-  positionInput.disabled = true;
-  try { await replayer.seek(Number(positionInput.value)); }
-  finally { positionInput.disabled = !loadedPayload; }
+
+const playerCard = document.querySelector(".replay-card");
+const expandButton = document.getElementById("expand-player");
+function setExpanded(expanded) {
+  playerCard.classList.toggle("expanded", expanded);
+  expandButton.setAttribute("aria-pressed", String(expanded));
+  expandButton.textContent = expanded ? "축소" : "⛶ 확대";
+  for (const el of document.querySelectorAll(".workspace-heading, .viewer-topbar, .inspector, .workflow-overview")) el.inert = expanded;
+  if (expanded) expandButton.focus();
+}
+expandButton.addEventListener("click", () => setExpanded(!playerCard.classList.contains("expanded")));
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && playerCard.classList.contains("expanded")) setExpanded(false);
 });
+replayFrame.addEventListener("load", () => {
+  replayFrame.contentDocument?.addEventListener("keydown", event => {
+    if (event.key === "Escape" && playerCard.classList.contains("expanded")) {
+      setExpanded(false);
+      expandButton.focus();
+    }
+  });
+});
+
 window.addEventListener("replay:cohort-result", event => {
   const { result, llm } = event.detail;
   const summary = result.summary;
@@ -99,7 +164,7 @@ window.addEventListener("replay:cohort-result", event => {
   note.textContent = "조건에 맞는 세션 전체의 행동을 분석했습니다. 세션 수는 고유 고객 수와 다를 수 있습니다.";
   card.append(note);
   lastBehaviorAnalysis = null;
-  document.querySelector(".insight-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  showTab(document.getElementById("tab-result"));
 });
 window.addEventListener("replay:single-mode", () => { if (loadedPayload) runLocalAnalysis(); });
 
@@ -115,14 +180,14 @@ document.addEventListener("keydown", (event) => {
     setSessionDrawerOpen(false);
   }
 });
-refreshButton.addEventListener("click", loadSessions);
+refreshButton.addEventListener("click", () => loadSessions());
 deleteAllSessionsButton.addEventListener("click", deleteAllSessions);
 
 mutationToggle.addEventListener("click", () => {
   const enabled = replayer.setApplyMutationEvents(!replayer.applyMutationEvents);
-  mutationToggle.textContent = enabled ? "Mutation ON" : "Mutation OFF";
+
   mutationToggle.setAttribute("aria-pressed", String(enabled));
-  setStatus(`Mutation apply is now ${enabled ? "ON" : "OFF"}.`);
+  if (loadedPayload) seekTo(replayer.currentTime);
 });
 
 playButton.addEventListener("click", () => {
@@ -148,8 +213,7 @@ playButton.addEventListener("click", () => {
 });
 
 stopButton.addEventListener("click", () => {
-  replayer.stop();
-  updatePosition(replayer.currentTime);
+  seekTo(0);
 });
 
 detailTabs.forEach((button) => {
@@ -226,7 +290,7 @@ async function runLlmAnalysis(analysisInstructions = "") {
     renderLlmInsight(json);
     setStatus("LLM 고객 행동 유형 분석을 완료했습니다.");
   } catch (error) {
-    setInsightMessage(`LLM 분석 실패: ${error.message}`);
+    if (analysisSessionId === selectedSessionId) setInsightMessage(`LLM 분석 실패 · ${error.message}`);
   } finally {
     llmAnalyzeButton.disabled = !loadedPayload;
   }
@@ -234,122 +298,157 @@ async function runLlmAnalysis(analysisInstructions = "") {
 
 loadSessions();
 
-async function loadSessions() {
-  setStatus("세션 목록을 불러오는 중...");
-  sessionList.innerHTML = "";
+searchInput.addEventListener("input", renderSessionList);
+document.getElementById("retry-sessions").addEventListener("click", () => loadSessions());
+moreSessions.addEventListener("click", () => loadSessions(true));
 
+function showPlaceholder(title, text, { record = false, retry = false } = {}) {
+  placeholder.hidden = false;
+  document.getElementById("placeholder-title").textContent = title;
+  document.getElementById("placeholder-text").textContent = text;
+  document.getElementById("record-link").hidden = !record;
+  document.getElementById("retry-sessions").hidden = !retry;
+}
+
+async function loadSessions(extending = false) {
+  const request = ++listRequest;
+  refreshButton.disabled = moreSessions.disabled = true;
+  setStatus("세션 목록을 불러오는 중…");
   try {
-    const response = await fetch("/api/replay/sessions?limit=100");
+    const offset = extending ? nextSessionOffset : 0;
+    const response = await fetch(`/api/replay/sessions?limit=${sessionPageSize + 1}&offset=${offset}`);
     const json = await response.json();
-    if (!response.ok) {
-      throw new Error(json.error || "세션 목록 조회 실패");
-    }
-
-    loadedSessions = Array.isArray(json.sessions) ? json.sessions : [];
+    if (request !== listRequest) return;
+    if (!response.ok) throw new Error(json.error || "세션 목록 조회 실패");
+    const rows = Array.isArray(json.sessions) ? json.sessions : [];
+    const page = rows.slice(0, sessionPageSize);
+    const known = new Set(extending ? loadedSessions.map(session => session.id) : []);
+    loadedSessions = extending ? loadedSessions.concat(page.filter(session => !known.has(session.id))) : page;
+    nextSessionOffset = offset + page.length;
+    moreSessions.hidden = rows.length <= sessionPageSize;
     loadedSessionCount = loadedSessions.length;
-    deleteAllSessionsButton.disabled = loadedSessionCount === 0;
-
-    if (!loadedSessions.length) {
-      sessionList.innerHTML = `<div class="session-item"><strong>저장된 세션 없음</strong><span>/web/test-page/index.html에서 먼저 상호작용을 만들어보세요.</span></div>`;
+    deleteAllSessionsButton.disabled = !loadedSessionCount;
+    renderSessionList();
+    if (!loadedSessionCount) {
       resetSelectedSession();
-      setStatus("저장된 세션이 없습니다.");
-      return;
+      showPlaceholder("아직 저장된 세션이 없어요", "실습 화면에서 기록을 시작하고 저장하면 여기에서 재생할 수 있어요.", {record:true, retry:true});
+      setStatus("저장된 세션 없음");
+    } else if (!loadedPayload || (moreSessions.hidden && !loadedSessions.some(session => session.id === selectedSessionId))) {
+      await selectSession(loadedSessions.find(session => session.id === selectedSessionId) || loadedSessions[0]);
+    } else {
+      setStatus(`세션 목록 갱신 완료 · ${loadedSessionCount}개`);
     }
-
-    loadedSessions.forEach((session) => {
-      const item = document.createElement("article");
-      item.className = "session-item";
-      item.dataset.sessionId = session.id;
-      const displayName = getSessionDisplayName(session);
-      const durationLabel = formatDuration((session.lastEventAt || session.endedAt || session.startedAt) - session.startedAt);
-      item.innerHTML = `
-        <button type="button" class="session-select">
-          <strong>${escapeHtml(displayName)}</strong>
-          <span>${new Date(session.startedAt).toLocaleString()}</span>
-          <span>${escapeHtml(session.projectId)} · ${escapeHtml(shortSessionId(session.id))}</span>
-          <span>${escapeHtml(session.pageUrl || "")}</span>
-          <div class="session-badges">
-            <b>${session.eventCount || 0} events</b>
-            <b>${durationLabel}</b>
-            <b>${escapeHtml(session.status || "unknown")}</b>
-          </div>
-        </button>
-        <button type="button" class="session-delete" aria-label="Delete session ${escapeHtml(session.id)}">삭제</button>
-      `;
-
-      item.querySelector(".session-select").addEventListener("click", () => selectSession(session));
-      item.querySelector(".session-delete").addEventListener("click", () => deleteSession(session));
-      sessionList.appendChild(item);
-    });
-
-    setStatus(`세션 ${json.sessions.length}개를 불러왔습니다.`);
-    if (!selectedSessionId) await selectSession(loadedSessions[0]);
   } catch (error) {
-    loadedSessions = [];
-    loadedSessionCount = 0;
-    deleteAllSessionsButton.disabled = true;
-    setStatus(`세션 목록 조회 실패: ${error.message}`);
+    if (request !== listRequest) return;
+    if (!loadedPayload) showPlaceholder("세션을 불러오지 못했어요", "저장소 연결을 확인한 뒤 다시 시도해 주세요.", {retry:true});
+    document.getElementById("library-count").textContent = "목록 조회 실패";
+    setStatus(`세션 목록 조회 실패 · ${error.message}`);
+  } finally {
+    if (request === listRequest) refreshButton.disabled = moreSessions.disabled = false;
   }
 }
 
+function renderSessionList() {
+  const term = searchInput.value.trim().toLocaleLowerCase();
+  const matches = loadedSessions.filter(session =>
+    [getSessionDisplayName(session), session.id, session.pageUrl].some(value => String(value || "").toLocaleLowerCase().includes(term)));
+  document.getElementById("library-count").textContent = term ? `불러온 세션 ${loadedSessions.length}개 중 ${matches.length}개 일치` : `최근 세션 ${matches.length}개`;
+  sessionList.replaceChildren();
+  if (!matches.length) {
+    sessionList.textContent = term ? "검색어와 일치하는 세션이 없어요." : "아직 저장된 세션이 없어요.";
+    return;
+  }
+  for (const session of matches) {
+    const item = document.createElement("article");
+    item.className = "session-item";
+    item.dataset.sessionId = session.id;
+    const active = session.id === selectedSessionId;
+    item.classList.toggle("active", active);
+    const displayName = getSessionDisplayName(session);
+    item.innerHTML = `
+      <button type="button" class="session-select" aria-current="${active}">
+        <strong>${escapeHtml(displayName)}</strong>
+        <span>${escapeHtml(formatStart(session.startedAt))} · ${escapeHtml(shortSessionId(session.id))}</span>
+        <span class="session-badges"><b>${escapeHtml(formatSessionStatus(session.status))}</b><b>전체 기록 ${escapeHtml(session.eventCount ?? 0)}건</b></span>
+      </button>
+      <button type="button" class="session-delete" aria-label="${escapeHtml(displayName)} 삭제">삭제</button>`;
+    item.querySelector(".session-select").addEventListener("click", () => selectSession(session));
+    item.querySelector(".session-delete").addEventListener("click", () => deleteSession(session));
+    sessionList.appendChild(item);
+  }
+}
+
+function formatStart(startedAt) {
+  const date = new Date(startedAt);
+  return Number.isNaN(date.getTime()) ? "시작 시간 미상" : date.toLocaleString("ko-KR", {year:"numeric", month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"});
+}
+
+function setPlayerEnabled(enabled) {
+  for (const el of [playButton, stopButton, speedSelect, positionInput, mutationToggle, expandButton]) el.disabled = !enabled;
+}
+
 async function selectSession(session) {
-  replayer.stop();
-  window.dispatchEvent(new CustomEvent("replay:session", { detail: { payload: null, sessionId: session.id } }));
+  resetSelectedSession();
+  const request = selectionRequest;
   selectedSessionId = session.id;
-  loadedPayload = null;
-  lastBehaviorAnalysis = null;
-  playButton.disabled = true;
-  stopButton.disabled = true;
-  localAnalyzeButton.disabled = true;
-  llmAnalyzeButton.disabled = true;
-
-  document.querySelectorAll(".session-item").forEach((item) => {
-    item.classList.toggle("active", item.dataset.sessionId === selectedSessionId);
-  });
-
   selectedTitle.textContent = getSessionDisplayName(session);
-  selectedMeta.textContent = `${shortSessionId(session.id)} · ${session.pageUrl || "unknown page"} · ${session.eventCount || 0} events`;
-  renderSelectedBadges(session, null);
-  setStatus("payload를 불러오는 중...");
-
+  selectedMeta.textContent = `${formatStart(session.startedAt)} · ${formatSessionStatus(session.status)}`;
+  document.querySelectorAll(".session-item").forEach(item => {
+    const active = item.dataset.sessionId === session.id;
+    item.classList.toggle("active", active);
+    item.querySelector(".session-select").setAttribute("aria-current", String(active));
+  });
+  setSessionDrawerOpen(false);
+  showTab(document.getElementById("tab-log"));
+  showPlaceholder("녹화 화면을 불러오는 중", "선택한 세션의 기록을 읽고 있어요.");
+  setStatus("세션 기록을 불러오는 중…");
   try {
     const response = await fetch(`/api/replay/sessions/${encodeURIComponent(session.id)}/payload`);
     const json = await response.json();
-    if (!response.ok) {
-      throw new Error(json.error || "payload 조회 실패");
-    }
-    if (selectedSessionId !== session.id) return;
-
+    if (request !== selectionRequest) return;
+    if (!response.ok || !Array.isArray(json.payload?.events)) throw new Error(json.error || "기록을 읽을 수 없습니다.");
     loadedPayload = json.payload;
     replayer.load(loadedPayload);
-    replayer.preview(() => {
-      syncHeatmapOverlay();
-      window.dispatchEvent(new CustomEvent("replay:session", { detail: { payload: loadedPayload, sessionId: selectedSessionId } }));
-      setStatus("재생 준비 완료 · Play 버튼을 누르면 시작됩니다.");
-    });
-    positionInput.max = Math.max(1, ...loadedPayload.events.map(event => Number(event.timeOffsetMs) || 0));
-    positionInput.disabled = false;
-    pauseButton.disabled = false;
+    const events = loadedPayload.events;
+    const duration = events.reduce((last, event) => Math.max(last, Number(event.timeOffsetMs) || 0), 0);
+    positionInput.max = Math.max(1, duration);
+    timeline.setEvents(events);
     updatePosition(0);
-    document.getElementById("cohort-result").hidden = true;
-    playButton.disabled = false;
-    stopButton.disabled = false;
-    localAnalyzeButton.disabled = false;
-    llmAnalyzeButton.disabled = false;
+    localAnalyzeButton.disabled = llmAnalyzeButton.disabled = false;
     runLocalAnalysis();
     renderSelectedBadges(session, loadedPayload);
-    setSessionDrawerOpen(false);
-    setStatus(`Payload loaded. events=${loadedPayload.eventCount}`);
+    const notify = () => window.dispatchEvent(new CustomEvent("replay:session", {detail:{payload:loadedPayload,sessionId:selectedSessionId}}));
+    if (!replayer.getSnapshotEvent()) {
+      notify();
+      showPlaceholder("재생할 초기 화면이 없어요", "수집된 행동은 행동 로그에서 확인할 수 있어요.");
+      setStatus("화면 스냅샷 없음");
+      return;
+    }
+    replayer.preview(() => {
+      if (request !== selectionRequest) return;
+      placeholder.hidden = true;
+      setPlayerEnabled(true);
+      notify();
+      setStatus("재생 준비 완료");
+    });
   } catch (error) {
-    setStatus(`Payload load failed: ${error.message}`);
+    if (request !== selectionRequest) return;
+    showPlaceholder("기록을 불러오지 못했어요", "같은 세션을 다시 불러오거나 목록에서 다른 세션을 선택하세요.", {retry:true});
+    setStatus(`세션 기록 조회 실패 · ${error.message}`);
   }
 }
 
 function setSessionDrawerOpen(open) {
+  const wasOpen = !sidebar.inert;
   viewerLayout.classList.toggle("session-drawer-open", open);
   viewerLayout.classList.toggle("session-drawer-closed", !open);
-  sessionDrawerToggle.setAttribute("aria-expanded", open ? "true" : "false");
+  sidebar.inert = !open;
+  document.querySelector(".replay-workspace").inert = open;
+  document.querySelector(".viewer-topbar").inert = open;
+  sessionDrawerToggle.setAttribute("aria-expanded", String(open));
   sessionDrawerBackdrop.hidden = !open;
+  if (open) searchInput.focus();
+  else if (wasOpen) sessionDrawerToggle.focus();
 }
 
 async function deleteSession(session) {
@@ -387,7 +486,7 @@ async function deleteAllSessions() {
     return;
   }
 
-  const ok = window.confirm(`저장된 세션 ${loadedSessionCount}개를 모두 삭제할까요?\n\n이 작업은 되돌릴 수 없습니다.`);
+  const ok = window.confirm("검색 범위와 관계없이 저장소의 모든 세션을 삭제할까요?\n\n이 작업은 되돌릴 수 없습니다.");
   if (!ok) {
     return;
   }
@@ -484,8 +583,15 @@ async function fetchJson(url, options = {}) {
 
 function resetSelectedSession() {
   replayer.stop();
-  pauseButton.disabled = true;
-  positionInput.disabled = true;
+  selectionRequest++;
+  seekRequest++;
+  replayer.payload = null;
+  replayer.timeline = [];
+  replayFrame.srcdoc = "";
+  timeline.setEvents(null);
+  setPlayerEnabled(false);
+  positionInput.max = 1;
+  updatePosition(0);
   selectedSessionId = "";
   loadedPayload = null;
   lastBehaviorAnalysis = null;
@@ -495,8 +601,8 @@ function resetSelectedSession() {
   stopButton.disabled = true;
   localAnalyzeButton.disabled = true;
   llmAnalyzeButton.disabled = true;
-  selectedTitle.textContent = "세션을 선택하세요";
-  selectedMeta.textContent = "왼쪽 목록에서 수집된 세션을 선택하면 payload를 로드합니다.";
+  selectedTitle.textContent = "세션 리플레이";
+  selectedMeta.textContent = "기록한 화면과 고객 행동을 함께 확인하세요.";
   selectedBadges.innerHTML = "";
   if (detailContent) {
     detailContent.textContent = "세션을 선택하면 주요 이벤트와 지표가 표시됩니다.";
@@ -521,14 +627,14 @@ function runLocalAnalysis() {
     renderMetrics(summary.metrics || {});
     renderCustomerTypeDefinition({
       name: "정밀 분석 전",
-      description: "현재 세션의 행동을 간단히 요약했습니다. 가운데에서 화면과 버튼 조건을 설정하고 분석을 실행하면 해당 고객군의 결과가 표시됩니다.",
+      description: "현재 세션의 행동을 간단히 요약했습니다. 분석 조건 탭에서 화면과 버튼을 선택해 해당 고객군을 분석할 수 있어요.",
       traits: (summary.customerType?.candidates || []).slice(0, 3).map((item) => `${item.labelKo} ${Math.round(item.score * 100)}%`)
     });
     renderList(insightEvidence, [
       `로컬 참고 후보: ${(summary.customerType?.candidates || []).slice(0, 3).map((item) => `${item.labelKo} ${Math.round(item.score * 100)}%`).join(", ")}`,
       `상호작용 이벤트 ${summary.interactionEvents}개, DOM 변경 ${summary.mutationEvents}개`,
       `고유 타겟 ${summary.uniqueTargets}개, 최대 스크롤 ${summary.maxScrollTop}px`,
-      `완료 버튼 제출 ${summary.submits}회, 빠른 반복 클릭 ${summary.rapidClickBursts}회, 같은 위치 반복 클릭 ${summary.repeatedClickTargets}개`
+      `주요 행동 버튼 클릭 ${summary.actionClicks}회, 빠른 반복 클릭 ${summary.rapidClickBursts}회, 같은 위치 반복 클릭 ${summary.repeatedClickTargets}개`
     ]);
     renderList(insightRecommendations, buildLocalCustomerDefinition(summary));
   } catch (error) {
@@ -633,22 +739,17 @@ function renderMetrics(metrics) {
 
 function renderSelectedBadges(session, payload) {
   const events = Array.isArray(payload?.events) ? payload.events : [];
-  const clicks = events.filter((event) => event.type === "event" && event.data?.eventType === "click").length;
-  const submits = events.filter((event) => event.type === "event" && event.data?.eventType === "submit").length;
-  const mutations = events.filter((event) => event.type === "mutation").length;
-  const durationMs = Math.max(0, ...events.map((event) => Number(event.timeOffsetMs) || 0));
+  const actions = events.filter(behaviorType);
+  const duration = events.reduce((max, event) => Math.max(max, Number(event.timeOffsetMs) || 0), 0);
   const badges = [
-    ["체류 시간", durationMs ? formatDuration(durationMs) : "-"],
-    ["기록 이벤트", payload?.eventCount ?? session?.eventCount ?? "-"],
-    ["클릭", clicks],
-    ["제출", submits],
-    ["화면 변화", mutations],
-    ["상태", formatSessionStatus(session?.status)]
+    ["재생 시간", clock(duration), "time"],
+    ["행동 이벤트", actions.length + "건", "events"],
+    ["버튼 클릭", actions.filter(e => e.data?.eventType === "click").length + "회", "click"],
+    ["페이지 방문", actions.filter(e => behaviorType(e) === "page").length + "회", "page"]
   ];
+  selectedBadges.innerHTML = badges.map(([label, value, kind]) =>
+    `<div><i class="stat-icon stat-${kind}" aria-hidden="true"></i><dt>${label}</dt><dd>${value}</dd></div>`).join("");
 
-  selectedBadges.innerHTML = badges.map(([label, value]) => `
-    <span><b>${escapeHtml(label)}</b>${escapeHtml(value)}</span>
-  `).join("");
 }
 
 function renderDetailTab() {
@@ -689,7 +790,7 @@ function renderDetailTab() {
 
 function renderTimelineTab() {
   const keyEvents = loadedPayload.events
-    .filter((event) => event.type === "event" || event.type === "snapshot" || event.type === "meta")
+    .filter(behaviorType)
     .slice(0, 12);
 
   detailContent.innerHTML = `
@@ -697,7 +798,7 @@ function renderTimelineTab() {
       ${keyEvents.map((event) => `
         <li>
           <span>${formatDuration(event.timeOffsetMs || 0)}</span>
-          <strong>${escapeHtml(formatEventType(event.data?.eventType || event.type))}</strong>
+          <strong>${escapeHtml(formatEventType(behaviorType(event) || event.type))}</strong>
           <em>${escapeHtml(event.data?.target || event.data?.reason || "")}</em>
         </li>
       `).join("")}
@@ -968,7 +1069,7 @@ function formatEventType(type) {
     mutation_attributes: "화면 속성 변경",
     mutation_characterData: "화면 문구 변경"
   };
-  return map[type] || type || "-";
+  return behaviorLabels[type] || map[type] || type || "-";
 }
 
 function formatReasonCode(code) {
@@ -992,6 +1093,10 @@ function formatReasonCode(code) {
 }
 
 function setStatus(message) {
+  if (message.startsWith("Replay started.")) message = "재생 중";
+  else if (message === "Replay completed.") message = "재생 완료";
+  else if (message === "Replay stopped.") message = "재생 중지";
+  else if (message.startsWith("Replay loaded.") || message.startsWith("Snapshot ready.")) message = "녹화 화면 준비 중";
   statusLine.textContent = message;
 }
 

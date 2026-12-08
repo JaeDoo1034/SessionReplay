@@ -1,3 +1,4 @@
+import { behaviorType } from "./behavior-events.js";
 import { parseHTML } from "linkedom";
 import { analyzeBehavior } from "./behavior-analyzer.js";
 
@@ -30,13 +31,13 @@ export function validateCriteria(input) {
 
 }
 
-// Screen context is evaluated BEFORE a click's subsequent view_state event.
+// Screen context is evaluated BEFORE a click's subsequent page visit.
 // A click that opens another screen belongs to the screen it originated from.
 export function matchSession(payload, criteria) {
   const events = payload?.events || [];
-  if (criteria.mode === "session") return events.filter(event => ["snapshot", "event"].includes(event.type)).map(event => ({
+  if (criteria.mode === "session") return events.filter(event => behaviorType(event)).map(event => ({
     timeOffsetMs: event.timeOffsetMs, type: event.type,
-    data: { eventType: event.data?.eventType, target: event.data?.target, screenName: event.data?.screenName }
+    data: { eventType: behaviorType(event), target: event.data?.target, screenName: event.data?.screenName }
   }));
   const conditions = criteria.conditions || [{ ...criteria, buttons: criteria.button ? [criteria.button] : [] }];
   const screenMatches = condition => currentPage === condition.pagePath && (!condition.screenName || screen === condition.screenName);
@@ -55,16 +56,17 @@ export function matchSession(payload, criteria) {
         matches.push({ timeOffsetMs: event.timeOffsetMs, type: event.type, data: { url: data.url, screenName: screen, pagePath: currentPage } });
       }
     }
-    if (event.type !== "event") continue;
-    if (["history_pushstate", "history_replacestate", "popstate", "hashchange", "pageshow"].includes(data.eventType) && data.href) {
+    const type = behaviorType(event);
+    if (!type) continue;
+    if (type === "page" && data.href) {
       currentPage = pagePath(data.href);
       screen = "";
     }
-    if (data.eventType === "view_state") screen = data.screenName || "";
+    if (type === "page" && data.screenName !== undefined) screen = data.screenName;
     if (!conditions.some(condition => screenMatches(condition) && (!condition.buttons.length ||
       (data.eventType === "click" && condition.buttons.some(button => targetMatches(doc, data.target, button.selectors)))))) continue;
     matches.push({ timeOffsetMs: event.timeOffsetMs, type: event.type, data: {
-      eventType: data.eventType, target: data.target, screenName: screen, pagePath: currentPage
+      eventType: type, target: data.target, screenName: screen, pagePath: currentPage
     } });
   }
   return matches;
@@ -112,9 +114,11 @@ export async function analyzeCohort(store, criteria, onProgress = () => {}) {
     }));
     for (const { session, payload, hits } of batch) {
       if (!hits.length) continue;
-      matchCount += hits.length;
+      // Snapshots establish screen presence. Only behavior records count as logs.
+      const behaviorHits = hits.filter(hit => hit.type === "event");
+      matchCount += behaviorHits.length;
       matched.push({ id: session.id, name: session.sessionName || session.name || session.id, summary: analyzeBehavior(payload).summary });
-      logs.push(...hits.slice(0, Math.max(0, 50 - logs.length)).map(event => ({ sessionId: session.id, ...event })));
+      logs.push(...behaviorHits.slice(0, Math.max(0, 50 - logs.length)).map(event => ({ sessionId: session.id, ...event })));
     }
     onProgress(Math.min(index + 4, sessions.length), sessions.length);
   }
@@ -128,7 +132,7 @@ export async function analyzeCohort(store, criteria, onProgress = () => {}) {
     metrics, averageDurationSec: Math.round(mean("durationSec")),
     totalEvents: total("totalEvents"), interactionEvents: total("interactionEvents"),
     clicks: matched.reduce((sum, s) => sum + (s.summary.byEventType.click || 0), 0),
-    inputs: matched.reduce((sum, s) => sum + (s.summary.byEventType.input || 0) + (s.summary.byEventType.change || 0), 0), submits: total("submits"),
+    inputs: matched.reduce((sum, s) => sum + (s.summary.byEventType.input || 0), 0), submits: total("submits"),
     perSessionSample: matched.slice(0, 30), sampleSize: Math.min(30, matched.length),
     samplingNote: matched.length > 30 ? "집계는 전체 일치 세션, 개별 요약 예시는 최신 30개 세션" : "모든 일치 세션 요약 포함"
   };

@@ -87,10 +87,12 @@ let currentScreen = "home";
 let currentCategory = "deposit";
 let currentProduct = null;
 let recentViewed = ["deposit-plus", "loan-credit", "savings-youth"];
-let sessionStatusText = "Ready";
-let latestSavedSessionCount = 0;
-const activityFeed = [];
-const bankActionLog = [];
+let sessionOperation = "";
+let behaviorCount = 0;
+let feedbackTimer;
+const narrowView = window.matchMedia("(max-width: 900px)");
+const favorites = new Set();
+const eventLabels = { page: "페이지 방문", click: "버튼 클릭", scroll: "스크롤", pop: "팝업", input: "입력" };
 
 const screenTitle = document.getElementById("screen-title");
 const productCategoriesEl = document.getElementById("product-categories");
@@ -113,21 +115,21 @@ const sessionStatus = document.getElementById("session-status");
 const sessionStarted = document.getElementById("session-started");
 const sessionId = document.getElementById("session-id");
 const sessionQueue = document.getElementById("session-queue");
-const sessionSaved = document.getElementById("session-saved");
+const sessionFeedback = document.getElementById("session-feedback");
 const sessionNameInput = document.getElementById("session-name-input");
 const sessionStart = document.getElementById("session-start");
 const sessionStop = document.getElementById("session-stop");
 const sessionFlush = document.getElementById("session-flush");
 const eventSelectDefault = document.getElementById("event-select-default");
 const eventOptions = Array.from(document.querySelectorAll("[data-event-option]"));
-const activityFeedEl = document.getElementById("activity-feed");
+const actionFeedback = document.getElementById("action-feedback");
 const bankActionLogEl = document.getElementById("bank-action-log");
+const sessionSettings = document.querySelector(".session-settings");
 
 document.addEventListener("click", (event) => {
   const screenButton = event.target.closest("[data-screen]");
   if (screenButton) {
     showScreen(screenButton.dataset.screen);
-    logBankAction("Screen opened", screenButton.textContent.trim() || screenButton.dataset.screen);
     return;
   }
 
@@ -145,7 +147,7 @@ document.addEventListener("click", (event) => {
 
   const quickAction = event.target.closest("[data-action]");
   if (quickAction) {
-    logBankAction("Quick action", quickAction.textContent.trim());
+    handleQuickAction(quickAction);
   }
 });
 
@@ -156,158 +158,232 @@ document.addEventListener("submit", (event) => {
   }
 
   event.preventDefault();
-  const formData = new FormData(form);
-  const filledFields = Array.from(formData.entries())
-    .filter(([, value]) => String(value || "").trim())
-    .map(([key]) => key);
-  logBankAction("Form submitted", `${form.dataset.flowForm} · ${filledFields.join(", ") || "empty"}`);
+  const data = new FormData(form);
+  if (form.dataset.flowForm === "support-search") {
+    const query = String(data.get("query")).trim();
+    const items = document.querySelectorAll('[data-view="support"] [data-action^="faq-"]');
+    let matches = 0;
+    items.forEach((item) => {
+      item.hidden = !item.textContent.includes(query);
+      if (!item.hidden) matches++;
+    });
+    showFeedback(matches ? `도움말 ${matches}건을 찾았어요.` : "일치하는 도움말이 없어요. 다른 단어로 검색해 보세요.");
+  } else if (form.dataset.flowForm === "exchange") {
+    const currency = String(data.get("currency")).slice(0, 3);
+    const amount = Number(String(data.get("exchangeAmount")).replaceAll(",", ""));
+    const rates = { USD: 1385.40, JPY: 9.42, EUR: 1604.22 };
+    showFeedback(Number.isFinite(amount) && amount > 0
+      ? `예상 원화 금액은 ${Math.round(amount * rates[currency]).toLocaleString("ko-KR")}원이에요.` : "환전할 금액을 숫자로 입력해 주세요.");
+  } else {
+    showFeedback("이체 실습을 완료했어요. 실제 금액은 출금되지 않아요.");
+  }
+});
+
+document.querySelector('[name="query"]').addEventListener("input", (event) => {
+  if (!event.target.value.trim()) document.querySelectorAll('[data-action^="faq-"]').forEach(item => { item.hidden = false; });
+});
+
+document.getElementById("easy-home").addEventListener("click", (event) => {
+  const enabled = document.documentElement.classList.toggle("large-text");
+  event.currentTarget.setAttribute("aria-pressed", String(enabled));
 });
 
 document.getElementById("notice-button").addEventListener("click", () => {
-  showScreen("support");
-  logBankAction("Notice opened", "읽지 않은 알림 3개");
+  showInfo("알림", "새 혜택 안내 · 급여이체 포인트 이벤트 · 체크카드 이용 내역이 도착했어요.");
 });
+document.getElementById("card-details").addEventListener("click", () => cardSheet.showModal());
 
-document.getElementById("account-detail").addEventListener("click", () => {
-  logBankAction("Account detail opened", "ON 주거래 통장 12,486,320원");
-});
+function handleQuickAction(button) {
+  const action = button.dataset.action;
+  const receiver = { "receiver-mom": "엄마", "receiver-rent": "월세", "receiver-saving": "여행통장" }[action];
+  if (receiver) {
+    const field = document.querySelector('[name="receiver"]');
+    field.value = receiver;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector('[name="amount"]').focus();
+    return;
+  }
+  if (action === "home-promo") return openEventDetail("event-salary");
+  if (action === "account-order") {
+    const list = document.querySelector('[data-view="accounts"] .finance-list');
+    list.replaceChildren(...Array.from(list.children).reverse());
+    button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") !== "true"));
+    return;
+  }
+  if (action === "spending-mode" || action === "asset-analysis") {
+    document.getElementById("spending-bars").scrollIntoView({block:"center"});
+    return;
+  }
+  if (action.startsWith("rate-")) {
+    const select = document.querySelector('[name="currency"]');
+    select.selectedIndex = ["usd", "jpy", "eur"].indexOf(action.slice(5));
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    document.querySelector('[name="exchangeAmount"]').focus();
+    return;
+  }
+  const help = {
+    "faq-transfer": "이체 한도는 보안 인증 수단과 계좌 유형에 따라 달라져요.",
+    "faq-card": "휴대폰 알림 권한과 카드 알림 수신 설정을 확인해 주세요.",
+    "faq-login": "등록된 기기에서는 간편 비밀번호로 로그인할 수 있어요.",
+    "deposit-consult": "목돈을 한 번에 맡길 때는 예금, 정기적으로 모을 때는 적금을 살펴보세요.",
+    "loan-consult": "대출 상품에서 자금 용도와 상환 조건을 비교할 수 있어요.",
+    "subscription-consult": "청약상품에서 납입 방법과 가입 대상을 확인해 보세요.",
+    "auto-transfer": "등록된 자동이체는 매월 25일 생활비 이체 1건이에요.",
+    "card-installment": "분할납부 가능한 결제는 총 2건이에요.",
+    "card-limit": "현재 일 이용 한도는 300만 원이에요.",
+    "card-benefit": "마트·배달 이용으로 이번 달 8,420포인트를 적립했어요.",
+    "attendance": "오늘의 실습 출석을 확인했어요.",
+    "travel-card": "여행 카드로 해외 결제와 환전 우대 혜택을 확인할 수 있어요.",
+    "won-mobile": "은행 앱에서 확인할 수 있는 알뜰폰 요금제 안내예요.",
+    "mobile-plan": "통화와 데이터 사용량에 맞춰 알뜰폰 요금제를 비교하는 서비스예요.",
+    "inclusive-finance": "생활 자금과 서민금융 지원에 관한 상담을 안내해요.",
+    "chatbot": "자주 묻는 질문에서 이체·카드·인증 관련 도움말을 바로 확인할 수 있어요.",
+    "call-center": "전화 상담에서는 계좌, 카드, 상품 이용을 안내해요.",
+    "branch-search": "영업점에서 처리할 수 있는 업무는 통장 발급, 상담, 외화 수령이에요.",
+    "security-center": "카드 분실 시 이용 정지와 재발급을 신청할 수 있어요.",
+    "award-event": "상반기 모바일 서비스 이용 고객을 위한 이벤트 안내예요.",
+    "icecream": "대상 상품의 첫 매수 고객에게 쿠폰을 제공하는 혜택이에요.",
+    "youth": "용돈을 받거나 사용할 때 내역을 함께 확인할 수 있어요.",
+    "family": "자녀 명의 계좌와 저축 목표를 함께 관리하는 서비스예요.",
+    "salary": "급여 고객은 급여이체 이벤트에서 적립 조건을 확인할 수 있어요.",
+    "retirement": "연금 수령과 생활비 관리에 필요한 서비스를 확인해 보세요.",
+    "budget-care": "이번 달 예산의 72%를 사용했어요. 소비 카테고리에서 지출 내역을 확인해 보세요.",
+    "invest-care": "실습 포트폴리오에서 투자 자산의 비중은 67.41%예요.",
+    "goal-care": "상품몰의 적금 항목에서 목표 기간에 맞는 상품을 비교해 보세요."
+  };
+  if (action === "account-hide") {
+    const list = document.querySelector('[data-view="accounts"]');
+    const hidden = list.classList.toggle("conceal-balances");
+    button.setAttribute("aria-pressed", String(hidden));
+    return;
+  }
+  const topic = button.querySelector("strong")?.textContent || button.textContent.trim();
+  showInfo(topic, help[action] || "이 서비스는 연수용 조회 항목이에요.");
+}
 
-document.getElementById("open-card-sheet").addEventListener("click", (event) => {
-  event.stopPropagation();
-  showScreen("cards");
-  logBankAction("Card sheet opened", "ON 체크카드");
-});
+function showInfo(title, text) {
+  if (cardSheet.open) cardSheet.close();
+  document.getElementById("info-title").textContent = title;
+  document.getElementById("info-copy").textContent = text;
+  document.getElementById("info-dialog").showModal();
+}
+
+function showFeedback(message) {
+  clearTimeout(feedbackTimer);
+  actionFeedback.hidden = false;
+  actionFeedback.textContent = message;
+  feedbackTimer = setTimeout(() => { actionFeedback.hidden = true; }, 5500);
+}
 
 document.getElementById("clear-recent").addEventListener("click", () => {
   recentViewed = [];
   renderRecentProducts();
-  logBankAction("Recent products cleared", "최근 본 상품 비움");
+  showFeedback("최근 본 상품을 비웠어요.");
 });
 
 document.getElementById("use-points").addEventListener("click", () => {
-  logBankAction("Benefit points opened", "48,730P");
+  showInfo("내 꿀머니", "사용 가능한 포인트는 9,789P예요.");
 });
 
 document.getElementById("toggle-spending").addEventListener("click", () => {
   spendingBars.classList.toggle("expanded");
-  logBankAction("Spending detail toggled", spendingBars.classList.contains("expanded") ? "상세 ON" : "상세 OFF");
+  const expanded = spendingBars.classList.contains("expanded");
+  document.getElementById("toggle-spending").setAttribute("aria-expanded", String(expanded));
+  document.getElementById("toggle-spending").textContent = expanded ? "접기" : "상세";
 });
 
 document.getElementById("favorite-product").addEventListener("click", () => {
   if (!currentProduct) {
     return;
   }
-  logBankAction("Product favorited", currentProduct.name);
+  if (favorites.has(currentProduct.id)) favorites.delete(currentProduct.id);
+  else favorites.add(currentProduct.id);
+  updateFavoriteButton();
 });
 
 document.getElementById("apply-product").addEventListener("click", () => {
   if (!currentProduct) {
     return;
   }
-  logBankAction("Product apply clicked", currentProduct.name);
+  productDialog.close();
+  showFeedback(`${currentProduct.name} 가입 실습을 완료했어요.`);
 });
 
-sessionPopoverToggle.addEventListener("click", () => {
-  openSessionPopover();
-});
-
-sessionPopoverClose.addEventListener("click", () => {
-  closeSessionPopover();
-});
-
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !sessionPopover.hidden) {
-    closeSessionPopover();
-  }
-});
-
-sessionFlush.addEventListener("click", async () => {
-  const sdk = window.SessionReplaySDK;
-  if (!sdk || typeof sdk.save !== "function") {
-    sessionStatusText = "SDK unavailable";
-    refreshSessionPanel();
-    return;
-  }
-
-  sessionStatusText = "Saving";
-  refreshSessionPanel();
-
-  try {
-    const sessionName = getSessionName();
-    await sdk.save({ sessionName });
-    sessionStatusText = "Saved";
-    logActivity("Session saved", sessionName || (sdk.getSessionId ? sdk.getSessionId() : ""));
-    await refreshSavedSessions();
-  } catch (error) {
-    sessionStatusText = "Save failed";
-    logActivity("Save failed", error.message || "Unknown error");
-  } finally {
-    refreshSessionPanel();
-  }
-});
-
-eventOptions.forEach((input) => {
-  input.addEventListener("change", () => {
-    applyEventSelection();
-    logActivity("Event filter changed", getSelectedEventNames().join(", "));
-    refreshSessionPanel();
-  });
-});
-
-eventSelectDefault.addEventListener("click", () => {
-  const defaultEvents = ["click", "input", "change", "submit", "scroll", "navigation", "dialog", "mutation"];
-  eventOptions.forEach((input) => {
-    input.checked = defaultEvents.includes(input.dataset.eventOption);
-  });
-  applyEventSelection();
-  logActivity("Event filter reset", defaultEvents.join(", "));
-  refreshSessionPanel();
-});
-
-sessionStart.addEventListener("click", () => {
-  startRecording();
-});
-
-sessionStop.addEventListener("click", () => {
-  stopRecording();
-});
-
-function startRecording() {
-  const sdk = window.SessionReplaySDK;
-  if (!sdk || typeof sdk.start !== "function") {
-    sessionStatusText = "SDK unavailable";
-    refreshSessionPanel();
-    return;
-  }
-
-  applyEventSelection();
-  applySessionName();
-  sdk.start();
-  sessionStatusText = "Recording";
-  logActivity("Recording started", `${sdk.getSessionId ? sdk.getSessionId() : ""} · ${getSelectedEventNames().join(", ")}`);
-  refreshSessionPanel();
+function updateFavoriteButton() {
+  const selected = favorites.has(currentProduct.id);
+  const button = document.getElementById("favorite-product");
+  button.setAttribute("aria-pressed", String(selected));
+  button.textContent = selected ? "관심상품 해제" : "관심상품";
 }
 
-async function stopRecording() {
-  const sdk = window.SessionReplaySDK;
-  if (!sdk || typeof sdk.pause !== "function") {
-    sessionStatusText = "SDK unavailable";
-    refreshSessionPanel();
-    return;
+sessionPopoverToggle.addEventListener("click", () => {
+  if (narrowView.matches) setMobilePanel(true);
+  else {
+    sessionPopover.scrollIntoView({block:"nearest"});
+    sessionPopover.focus({preventScroll:true});
   }
+});
+sessionPopoverClose.addEventListener("click", () => setMobilePanel(false));
+document.getElementById("panel-backdrop").addEventListener("click", () => setMobilePanel(false));
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && sessionPopover.classList.contains("open")) setMobilePanel(false);
+});
+narrowView.addEventListener("change", () => setMobilePanel(false, false));
+function setMobilePanel(open, restoreFocus = true) {
+  sessionPopover.classList.toggle("open", open);
+  document.getElementById("panel-backdrop").hidden = !open;
+  document.querySelectorAll(".global-nav, .app-header, .app-surface").forEach(el => { el.inert = open; });
+  if (narrowView.matches) sessionPopoverToggle.setAttribute("aria-expanded", String(open));
+  else sessionPopoverToggle.removeAttribute("aria-expanded");
+  if (open) {
+    sessionPopover.setAttribute("role", "dialog");
+    sessionPopover.setAttribute("aria-modal", "true");
+  } else {
+    sessionPopover.removeAttribute("role");
+    sessionPopover.removeAttribute("aria-modal");
+  }
+  if (open) sessionPopoverClose.focus();
+  else if (restoreFocus) sessionPopoverToggle.focus();
+}
 
-  sessionStatusText = "Stopping";
+eventOptions.forEach(input => input.addEventListener("change", applyEventSelection));
+eventSelectDefault.addEventListener("click", () => {
+  eventOptions.forEach(input => { input.checked = input.defaultChecked; });
+  applyEventSelection();
+});
+
+const sdk = window.SessionReplaySDK;
+sessionStart.addEventListener("click", () => {
+  applyEventSelection();
+  applySessionName();
+  behaviorCount = 0;
+  bankActionLogEl.replaceChildren();
+  document.getElementById("event-total").textContent = "0건";
+  document.getElementById("empty-log").hidden = false;
+  sessionFeedback.hidden = true;
+  if (sessionPopover.classList.contains("open")) setMobilePanel(false);
+  sdk.start(pageDetails(currentScreen));
   refreshSessionPanel();
+});
+sessionStop.addEventListener("click", () => updateRecording("stopping"));
+sessionFlush.addEventListener("click", () => updateRecording("saving"));
 
+async function updateRecording(operation) {
+  if (sessionOperation) return;
+  sessionOperation = operation;
+  sessionFeedback.hidden = true;
+  refreshSessionPanel();
   try {
-    await sdk.pause();
-    sessionStatusText = "Stopped";
-    logActivity("Recording stopped", "Save를 누르면 viewer에서 종료된 세션으로 볼 수 있습니다.");
-  } catch (error) {
-    sessionStatusText = "Stop failed";
-    logActivity("Stop failed", error.message || "Unknown error");
+    if (operation === "stopping") await sdk.pause();
+    else await sdk.save({sessionName:getSessionName()});
+    sessionFeedback.textContent = operation === "stopping" ? "기록을 중지했어요. 세션을 저장해 주세요." : "저장했어요. 뷰어에서 이 세션을 재생할 수 있어요.";
+  } catch {
+    sessionFeedback.textContent = "서버 전송에 실패했어요. 연결을 확인한 뒤 세션 저장을 다시 눌러 주세요.";
   } finally {
+    sessionOperation = "";
+    sessionFeedback.hidden = false;
     refreshSessionPanel();
+    if (sessionSettings.open) refreshRecentSessionCount();
   }
 }
 
@@ -316,21 +392,33 @@ renderEvents();
 renderSpending();
 applyEventSelection();
 showScreen("home");
-logActivity("Page opened", "Ready. Start를 누르면 그 순간부터 기록됩니다.");
-logBankAction("Home opened", "ON 주거래 통장");
+setMobilePanel(false, false);
+sdk?.onBehaviorEvent?.(renderBehaviorEvent);
 refreshSessionPanel();
-refreshSavedSessions();
-window.setInterval(refreshSessionPanel, 1200);
+sessionSettings.addEventListener("toggle", () => {
+  if (sessionSettings.open) {
+    refreshQueueCount();
+    refreshRecentSessionCount();
+  }
+});
+window.setInterval(() => {
+  if (sessionSettings.open) refreshQueueCount();
+}, 1200);
 
 function showScreen(screenName) {
+  const previousScreen = currentScreen;
+  const previousTitle = screenTitle.textContent;
   currentScreen = screenName;
   document.querySelectorAll(".screen").forEach((screen) => {
     screen.classList.toggle("active", screen.dataset.view === screenName);
   });
 
-  document.querySelectorAll("[data-screen]").forEach((button) => {
-    const selected = button.dataset.screen === screenName;
+  const navScreen = { "product-list": "products", "event-detail": "benefits" }[screenName] || screenName;
+  document.querySelectorAll("nav [data-screen]").forEach((button) => {
+    const selected = button.dataset.screen === navScreen;
     button.classList.toggle("active", selected);
+    if (selected) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
   });
 
   const titles = {
@@ -340,29 +428,28 @@ function showScreen(screenName) {
     products: "상품몰",
     "product-list": `${getCategoryLabel(currentCategory)} 상품`,
     benefits: "혜택몰",
-    "event-detail": "이벤트 안내",
+    "event-detail": eventTitle.textContent,
     assets: "자산·소비",
     cards: "카드",
     exchange: "환전",
     support: "고객센터"
   };
   screenTitle.textContent = titles[screenName] || "ON Bank";
-  trackViewState(screenName);
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  if (previousScreen !== screenName || previousTitle !== screenTitle.textContent) {
+    window.SessionReplaySDK?.track("page", pageDetails(screenName));
+  }
+  actionFeedback.hidden = true;
+  window.scrollTo({ top: 0, behavior: "instant" });
 }
 
-function trackViewState(screenName) {
-  const sdk = window.SessionReplaySDK;
-  if (!sdk || typeof sdk.track !== "function" || (typeof sdk.isRecording === "function" && !sdk.isRecording())) {
-    return;
-  }
-
-  sdk.track("view_state", {
+function pageDetails(screenName) {
+  return {
+    href: location.href,
     screenName,
     title: screenTitle.textContent,
     activeSelector: `.screen[data-view="${screenName}"]`,
     scrollTop: window.scrollY
-  });
+  };
 }
 
 function openProductCategory(categoryId) {
@@ -371,7 +458,7 @@ function openProductCategory(categoryId) {
   renderProductList();
   renderRecentProducts();
   showScreen("product-list");
-  logBankAction("Product category opened", getCategoryLabel(categoryId));
+
 }
 
 function renderProductCategories() {
@@ -413,11 +500,11 @@ function renderProductList() {
 
 function renderRecentProducts() {
   recentProductList.innerHTML = "";
+  document.getElementById("recent-count").textContent = `${recentViewed.length}개`;
   const recentProducts = recentViewed.map(findProductById).filter(Boolean);
 
   if (!recentProducts.length) {
-    const empty = document.createElement("button");
-    empty.type = "button";
+    const empty = document.createElement("p");
     empty.innerHTML = "<strong>최근 본 상품 없음</strong><span>상품을 선택하면 이곳에 표시됩니다.</span>";
     recentProductList.appendChild(empty);
     return;
@@ -449,7 +536,7 @@ function openProductDetail(productId) {
   dialogProductDescription.textContent = product.summary;
   dialogProductTags.innerHTML = product.tags.map((tag) => `<span>${escapeHtml(tag)}</span>`).join("");
   productDialog.showModal();
-  logBankAction("Product detail opened", product.name);
+  updateFavoriteButton();
 }
 
 function renderEvents() {
@@ -491,11 +578,11 @@ function openEventDetail(eventId) {
     <button type="button" id="join-event">이벤트 참여</button>
   `;
   eventDetailCard.querySelector("#join-event").addEventListener("click", () => {
-    logBankAction("Event joined", item.title);
+    showFeedback("이벤트 참여 실습을 완료했어요.");
   });
 
   showScreen("event-detail");
-  logBankAction("Event detail opened", item.title);
+
 }
 
 function renderSpending() {
@@ -506,6 +593,7 @@ function renderSpending() {
     row.className = "spending-item";
     row.innerHTML = `
       <div><strong>${escapeHtml(item.label)}</strong><span>${escapeHtml(item.amount)}</span></div>
+      <small class="spending-detail">가장 큰 지출 대비 ${Math.round(Number(item.amount.replace(/[^0-9]/g, "")) / 642800 * 100)}%</small>
       <div class="spending-track"><span style="width:${item.percent}%"></span></div>
     `;
     spendingBars.appendChild(row);
@@ -518,27 +606,6 @@ function findProductById(productId) {
 
 function getCategoryLabel(categoryId) {
   return productCategories.find((category) => category.id === categoryId)?.label || "금융";
-}
-
-function openSessionPopover() {
-  const nextOpen = sessionPopover.hidden;
-  sessionPopover.hidden = !nextOpen;
-  sessionPopoverToggle.setAttribute("aria-expanded", nextOpen ? "true" : "false");
-  if (nextOpen) {
-    refreshSessionPanel();
-    refreshSavedSessions();
-  }
-}
-
-function closeSessionPopover() {
-  sessionPopover.hidden = true;
-  sessionPopoverToggle.setAttribute("aria-expanded", "false");
-}
-
-function getSelectedEventNames() {
-  return eventOptions
-    .filter((input) => input.checked)
-    .map((input) => input.dataset.eventOption);
 }
 
 function getSelectedEventMap() {
@@ -581,107 +648,70 @@ function setEventOptionsDisabled(disabled) {
   eventSelectDefault.disabled = disabled;
 }
 
-function logActivity(title, detail = "") {
-  activityFeed.unshift({
-    title,
-    detail,
-    time: new Date()
-  });
-
-  if (activityFeed.length > 8) {
-    activityFeed.length = 8;
+function describeBehavior(item) {
+  if (item.eventType === "pop") return item.action === "open" ? "팝업 열기" : "팝업 닫기";
+  if (item.title || item.text?.trim()) return (item.title || item.text).trim().replace(/\s+/g, " ").slice(0, 45);
+  if (item.eventType === "input" && item.target) {
+    const field = document.querySelector(item.target);
+    const fields = { receiver: "받는 분", amount: "보낼 금액", memo: "메모", query: "도움말 검색어", currency: "통화", exchangeAmount: "환전 금액" };
+    if (fields[field?.name]) return fields[field.name];
   }
-
-  renderActivityFeed();
+  return eventLabels[item.eventType] || item.eventType;
 }
 
-function renderActivityFeed() {
-  activityFeedEl.innerHTML = "";
-
-  activityFeed.forEach((item) => {
-    const li = document.createElement("li");
-    li.innerHTML = `
-      <strong>${escapeHtml(item.title)}</strong>
-      <span>${escapeHtml(item.detail)} · ${item.time.toLocaleTimeString()}</span>
-    `;
-    activityFeedEl.appendChild(li);
-  });
-}
-
-function logBankAction(title, detail = "") {
-  bankActionLog.unshift({
-    title,
-    detail,
-    time: new Date()
-  });
-
-  if (bankActionLog.length > 9) {
-    bankActionLog.length = 9;
-  }
-
-  renderBankActionLog();
-}
-
-function renderBankActionLog() {
-  bankActionLogEl.innerHTML = "";
-
-  bankActionLog.forEach((item) => {
-    const li = document.createElement("li");
-    li.innerHTML = `
-      <strong>${escapeHtml(item.title)}</strong>
-      <span>${escapeHtml(item.detail)} · ${item.time.toLocaleTimeString()}</span>
-    `;
-    bankActionLogEl.appendChild(li);
-  });
+function renderBehaviorEvent(item) {
+  const row = document.createElement("li");
+  const label = document.createElement("strong");
+  const type = document.createElement("code");
+  const time = document.createElement("time");
+  label.textContent = describeBehavior(item);
+  type.textContent = item.eventType;
+  type.title = eventLabels[item.eventType] || item.eventType;
+  time.textContent = new Date(item.at).toLocaleTimeString("ko-KR", {hour12:false});
+  time.dateTime = new Date(item.at).toISOString();
+  row.append(type, label, time);
+  bankActionLogEl.prepend(row);
+  if (bankActionLogEl.children.length > 6) bankActionLogEl.lastElementChild.remove();
+  document.getElementById("empty-log").hidden = true;
+  document.getElementById("event-total").textContent = `${++behaviorCount}건`;
 }
 
 function refreshSessionPanel() {
-  const sdk = window.SessionReplaySDK;
-  const currentSessionId = sdk && typeof sdk.getSessionId === "function" ? sdk.getSessionId() : "";
-  const queueSize = sdk && typeof sdk.getQueueSize === "function" ? sdk.getQueueSize() : 0;
-  const recordingState = sdk && typeof sdk.getRecordingState === "function"
-    ? sdk.getRecordingState()
-    : (sdk && typeof sdk.isRecording === "function" && sdk.isRecording() ? "recording" : (currentSessionId ? "stopped" : "ready"));
-  const isRecording = recordingState === "recording";
-  const startedAt = sdk && typeof sdk.getStartedAt === "function" ? sdk.getStartedAt() : 0;
-  const statusLabels = {
-    ready: "Ready",
-    recording: "Recording",
-    stopped: "Stopped",
-    saved: "Saved"
-  };
-  const statusText = statusLabels[recordingState] || "Ready";
-
-  sessionStatus.textContent = ["Recording", "Stopped", "Ready", "Saved"].includes(sessionStatusText)
-    ? statusText
-    : sessionStatusText;
-  sessionStarted.textContent = startedAt ? new Date(startedAt).toLocaleTimeString() : "-";
-  sessionId.textContent = currentSessionId || "-";
-  sessionQueue.textContent = `${queueSize} events`;
-  sessionSaved.textContent = `${latestSavedSessionCount} sessions`;
-  sessionStart.disabled = Boolean(isRecording) || Boolean(currentSessionId && recordingState !== "saved");
-  sessionStop.disabled = !isRecording;
-  sessionFlush.disabled = !currentSessionId || isRecording || recordingState === "saved";
-  setEventOptionsDisabled(Boolean(isRecording));
-
-  sessionPopoverToggle.classList.toggle("is-recording", Boolean(isRecording));
-  sessionPopoverToggle.classList.toggle("is-stopped", recordingState === "stopped");
-  sessionPopoverToggle.classList.toggle("is-saved", recordingState === "saved");
-  sessionPopoverToggle.innerHTML = `<span></span>${statusText}`;
+  const state = sdk?.getRecordingState() || "ready";
+  const labels = { ready:"기록 대기", recording:"기록 중", stopped:"기록 중지", saved:"저장 완료", stopping:"중지 중", saving:"저장 중" };
+  const status = sessionOperation || state;
+  const label = sdk ? labels[status] : "SDK 연결 실패";
+  if (sessionStatus.textContent !== label) sessionStatus.textContent = label;
+  sessionStatus.dataset.state = status;
+  sessionPopoverToggle.classList.toggle("recording", state === "recording");
+  document.getElementById("console-label").textContent = state === "recording" ? "행동 로그 · 기록 중" : "행동 로그";
+  sessionStart.hidden = state !== "ready" && state !== "saved";
+  sessionStart.textContent = state === "saved" ? "새 기록 시작" : "기록 시작";
+  sessionStart.disabled = !sdk || Boolean(sessionOperation);
+  sessionStop.hidden = state !== "recording" && sessionOperation !== "stopping";
+  sessionFlush.hidden = state !== "stopped" || sessionOperation === "stopping";
+  sessionStop.disabled = sessionFlush.disabled = Boolean(sessionOperation);
+  setEventOptionsDisabled(state === "recording" || state === "stopped" || Boolean(sessionOperation));
+  sessionStarted.textContent = sdk?.getStartedAt() ? new Date(sdk.getStartedAt()).toLocaleTimeString("ko-KR") : "—";
+  sessionId.textContent = sdk?.getSessionId() || "—";
+  refreshQueueCount();
 }
 
-async function refreshSavedSessions() {
+function refreshQueueCount() {
+  const text = `${sdk?.getQueueSize() || 0}건`;
+  if (sessionQueue.textContent !== text) sessionQueue.textContent = text;
+}
+
+async function refreshRecentSessionCount() {
+  const recent = document.getElementById("session-saved");
   try {
     const response = await fetch("/api/replay/sessions?limit=20");
-    const json = await response.json();
-    if (!response.ok) {
-      throw new Error(json.error || "Session API failed");
-    }
-    latestSavedSessionCount = Array.isArray(json.sessions) ? json.sessions.length : 0;
+    if (!response.ok) throw new Error();
+    const {sessions} = await response.json();
+    recent.textContent = `${sessions.length}개 (최대 20개)`;
   } catch {
-    latestSavedSessionCount = 0;
+    recent.textContent = "조회할 수 없음";
   }
-  refreshSessionPanel();
 }
 
 function escapeHtml(value) {

@@ -112,7 +112,7 @@ app.get("/sdk/:file", (req, res) => {
 });
 
 app.get("/src/:file", (req, res) => {
-  const allowedBrowserModules = new Set(["behavior-analyzer.js", "replayer.js"]);
+  const allowedBrowserModules = new Set(["behavior-analyzer.js", "behavior-events.js", "replayer.js"]);
   if (!allowedBrowserModules.has(req.params.file)) {
     return res.status(404).send("Not found");
   }

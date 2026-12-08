@@ -1,12 +1,7 @@
-const DEFAULT_EVENTS = ["click", "mousemove", "input", "change", "submit", "scroll"];
-const DEFAULT_NAVIGATION_EVENTS = [
-  "hashchange",
-  "popstate",
-  "beforeunload",
-  "pagehide",
-  "pageshow",
-  "visibilitychange"
-];
+import { buttonSelector } from "./behavior-events.js";
+
+const DEFAULT_EVENTS = ["click", "input", "change", "scroll"];
+const DEFAULT_NAVIGATION_EVENTS = ["hashchange", "popstate"];
 
 export const DEFAULT_BLOCK_SELECTORS = [
   ".rr-block",
@@ -52,7 +47,7 @@ export class SessionRecorder {
     this.startedAt = 0;
     this.events = [];
     this.sequence = 0;
-    this.lastMousemoveAt = 0;
+    this.pendingInputs = new WeakMap();
     this.lastByEventType = { input: 0, change: 0, scroll: 0 };
     this.currentIntentSeq = 0;
 
@@ -112,7 +107,7 @@ export class SessionRecorder {
     this.startedAt = performance.now();
     this.events = [];
     this.sequence = 0;
-    this.lastMousemoveAt = 0;
+    this.pendingInputs = new WeakMap();
     this.lastByEventType = { input: 0, change: 0, scroll: 0 };
     this.currentIntentSeq = 0;
     this.droppedEventCount = 0;
@@ -129,6 +124,8 @@ export class SessionRecorder {
       html: getSnapshotHtmlForRecording(this.policy)
     });
 
+    this.lastHref = window.location.href;
+    this.record("event", { eventType: "page", href: this.lastHref, title: document.title });
     this.attachMutationObserver();
     this.attachEventListeners();
     this.attachNavigationListeners();
@@ -204,22 +201,12 @@ export class SessionRecorder {
 
     const now = performance.now();
     const last = Number(this.lastByEventType[eventType] || 0);
-    if (now - last < debounceMs) {
+    if (last && now - last < debounceMs) {
       return true;
     }
 
     this.lastByEventType[eventType] = now;
     return false;
-  }
-
-  recordIntentMarker(intentType, targetNode) {
-    this.currentIntentSeq += 1;
-    this.record("event", {
-      eventType: "intent_marker",
-      intentType,
-      intentSeq: this.currentIntentSeq,
-      target: getNodePath(targetNode)
-    });
   }
 
   getSafeMutationInnerHTML(mutation) {
@@ -262,6 +249,11 @@ export class SessionRecorder {
           if (allInternal && this.shouldIgnoreNode(mutation.target)) {
             return;
           }
+        }
+
+        if (mutation.attributeName === "open" && mutation.target.tagName === "DIALOG") {
+          const open = mutation.oldValue === null;
+          this.record("event", { eventType: "pop", action: open ? "open" : "close", open, target: getNodePath(mutation.target) });
         }
 
         const oldValue = getMutationOldValue(mutation, this.policy);
@@ -322,69 +314,48 @@ export class SessionRecorder {
         };
 
         if (eventName === "click") {
-          const pointerMeta = getPointerMeta(event);
+          const button = event.target.closest?.(buttonSelector);
+          if (!button) return;
+          this.currentIntentSeq++;
           this.record("event", {
             ...common,
+            target: getNodePath(button),
             x: event.clientX,
             y: event.clientY,
             viewportWidth: window.innerWidth,
             viewportHeight: window.innerHeight,
-            ...pointerMeta,
+            ...getPointerMeta(event),
             button: event.button
-          });
-
-          this.recordIntentMarker("click", event.target);
-
-          const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
-          if (anchor && !this.shouldIgnoreNode(anchor)) {
-            this.record("event", {
-              eventType: "navigation_intent",
-              target: getNodePath(anchor),
-              href: anchor.href,
-              pathname: anchor.pathname,
-              hash: anchor.hash,
-              targetBlank: anchor.target === "_blank",
-              sameOrigin: anchor.origin === window.location.origin
-            });
-          }
-          return;
-        }
-
-        if (eventName === "mousemove") {
-          const now = performance.now();
-          if (now - this.lastMousemoveAt < this.limits.mousemoveSampleMs) {
-            return;
-          }
-
-          this.lastMousemoveAt = now;
-          const pointerMeta = getPointerMeta(event);
-          this.record("event", {
-            ...common,
-            x: event.clientX,
-            y: event.clientY,
-            viewportWidth: window.innerWidth,
-            viewportHeight: window.innerHeight,
-            ...pointerMeta
           });
           return;
         }
 
         if (eventName === "input" || eventName === "change") {
-          if (this.shouldDebounce(eventName, this.limits.inputDebounceMs)) {
+          if (eventName === "input" && this.pendingInputs.has(event.target) && this.shouldDebounce(eventName, this.limits.inputDebounceMs)) {
             return;
           }
 
           const rawValue = getInputValue(event.target, false, this.policy);
           const maskedValue = getInputValue(event.target, this.policy.maskAllInputs, this.policy);
+          const checked = /^(checkbox|radio)$/.test(event.target.type) ? event.target.checked : undefined;
+          const signature = JSON.stringify([maskedValue, checked]);
+          if (eventName === "change") {
+            const duplicate = this.pendingInputs.get(event.target) === signature;
+            this.pendingInputs.delete(event.target);
+            if (duplicate) return;
+          } else {
+            this.pendingInputs.set(event.target, signature);
+          }
           if (rawValue !== maskedValue) {
             this.redactionStats.maskedInputEvents += 1;
           }
 
           this.record("event", {
             ...common,
+            eventType: "input", action: eventName, checked,
             value: maskedValue
           });
-          this.recordIntentMarker(eventName, event.target);
+          this.currentIntentSeq++;
           return;
         }
 
@@ -402,22 +373,12 @@ export class SessionRecorder {
           return;
         }
 
-        if (eventName === "submit") {
-          this.record("event", {
-            ...common,
-            prevented: event.defaultPrevented
-          });
-          this.recordIntentMarker("submit", event.target);
-          return;
-        }
-
-        this.record("event", common);
       };
 
       const target = eventName === "scroll" ? document : this.root;
       target.addEventListener(eventName, handler, {
         capture: true,
-        passive: eventName === "scroll" || eventName === "mousemove"
+        passive: eventName === "scroll"
       });
 
       this.boundEventHandlers.push({ target, eventName, handler });
@@ -432,23 +393,18 @@ export class SessionRecorder {
   }
 
   attachNavigationListeners() {
-    this.navigationEventsToRecord.forEach((eventName) => {
-      const target = eventName === "visibilitychange" ? document : window;
-      const handler = (event) => {
-        this.record("event", {
-          eventType: eventName,
-          href: window.location.href,
-          pathname: window.location.pathname + window.location.search,
-          hash: window.location.hash,
-          visibilityState: document.visibilityState,
-          persisted: typeof event.persisted === "boolean" ? event.persisted : undefined,
-          state: eventName === "popstate" ? safeJson(event.state) : undefined
-        });
-      };
-
-      target.addEventListener(eventName, handler, true);
-      this.boundNavigationHandlers.push({ target, eventName, handler });
+    this.navigationEventsToRecord.filter(name => DEFAULT_NAVIGATION_EVENTS.includes(name)).forEach(eventName => {
+      const handler = () => this.recordPageChange();
+      window.addEventListener(eventName, handler, true);
+      this.boundNavigationHandlers.push({ target: window, eventName, handler });
     });
+  }
+
+  recordPageChange() {
+    const href = window.location.href;
+    if (href === this.lastHref) return;
+    this.lastHref = href;
+    this.record("event", { eventType: "page", href, title: document.title });
   }
 
   detachNavigationListeners() {
@@ -469,23 +425,13 @@ export class SessionRecorder {
 
     window.history.pushState = function patchedPushState(state, title, url) {
       const result = recorder.originalPushState.apply(window.history, [state, title, url]);
-      recorder.record("event", {
-        eventType: "history_pushstate",
-        href: window.location.href,
-        targetUrl: resolveHistoryUrl(url),
-        state: safeJson(state)
-      });
+      recorder.recordPageChange();
       return result;
     };
 
     window.history.replaceState = function patchedReplaceState(state, title, url) {
       const result = recorder.originalReplaceState.apply(window.history, [state, title, url]);
-      recorder.record("event", {
-        eventType: "history_replacestate",
-        href: window.location.href,
-        targetUrl: resolveHistoryUrl(url),
-        state: safeJson(state)
-      });
+      recorder.recordPageChange();
       return result;
     };
 
@@ -1026,25 +972,5 @@ function utf8ByteLength(value) {
     return new TextEncoder().encode(text).length;
   } catch {
     return text.length;
-  }
-}
-
-function resolveHistoryUrl(url) {
-  if (url === null || url === undefined || url === "") {
-    return window.location.href;
-  }
-
-  try {
-    return new URL(String(url), window.location.href).href;
-  } catch {
-    return String(url);
-  }
-}
-
-function safeJson(value) {
-  try {
-    return JSON.parse(JSON.stringify(value));
-  } catch {
-    return null;
   }
 }

@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "src/server.js": {
-      "includeFiles": "{web/**,sdk/**,src/replayer.js}"
+      "includeFiles": "{web/**,sdk/**,src/replayer.js,src/behavior-events.js}"
     }
   }
 }

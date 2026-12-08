@@ -1,20 +1,22 @@
+import { behaviorType } from "./behavior-events.js";
+
 export function analyzeBehavior(payload) {
   const events = Array.isArray(payload?.events) ? payload.events : [];
-  const interactionEvents = events.filter((event) => event.type === "event");
+  const interactionEvents = events.filter(behaviorType);
   const mutationEvents = events.filter((event) => event.type === "mutation");
 
-  const byEventType = countBy(interactionEvents, (event) => event.data?.eventType || "unknown");
+  const byEventType = countBy(interactionEvents, behaviorType);
   const durationMs = Math.max(0, ...events.map((event) => Number(event.timeOffsetMs) || 0));
 
   const clicks = interactionEvents.filter((event) => event.data?.eventType === "click");
-  const mouseMoves = interactionEvents.filter((event) => event.data?.eventType === "mousemove");
-  const inputs = interactionEvents.filter((event) => event.data?.eventType === "input" || event.data?.eventType === "change");
+  const mouseMoves = events.filter((event) => event.type === "event" && event.data?.eventType === "mousemove");
+  const inputs = interactionEvents.filter((event) => behaviorType(event) === "input");
   const scrolls = interactionEvents.filter((event) => event.data?.eventType === "scroll");
-  const submits = interactionEvents.filter((event) => event.data?.eventType === "submit");
+  const submits = events.filter((event) => event.type === "event" && event.data?.eventType === "submit");
   const meaningfulSubmits = submits.filter((event) => !String(event.data?.target || "").includes("dialog"));
   const actionClicks = clicks.filter((event) => /가입하기|이체 확인|이벤트 참여|예상 금액 보기|검색|신청|확인/.test(String(event.data?.text || "")));
-  const navigationIntents = interactionEvents.filter((event) => event.data?.eventType === "navigation_intent");
-  const viewStates = interactionEvents.filter((event) => event.data?.eventType === "view_state");
+  const navigationIntents = events.filter((event) => event.type === "event" && event.data?.eventType === "navigation_intent");
+  const viewStates = interactionEvents.filter((event) => behaviorType(event) === "page");
   const journeyContext = getJourneyContext({ events, interactionEvents, clicks, submits, viewStates });
 
   const maxScrollTop = maxOf(scrolls, (event) => Number(event.data?.scrollTop) || 0);
@@ -37,7 +39,7 @@ export function analyzeBehavior(payload) {
   const mutationScore = clampScore(mutationEvents.length / 28);
   const formScore = clampScore(inputs.length / 8);
   const completionScore = meaningfulSubmits.length > 0 || actionClicks.length > 0 ? 1 : 0;
-  const navigationScore = clampScore(navigationIntents.length / 3);
+  const navigationScore = clampScore(Math.max(navigationIntents.length, viewStates.length - 1) / 3);
   const frictionClickScore = clampScore((rapidClickBursts * 0.45) + (repeatedClickTargets * 0.25));
   const rawBounceRiskScore = ((durationMs < 12000 ? 1 : 0) * 0.48) + ((interactionEvents.length < 8 ? 1 : 0) * 0.34) + ((maxScrollTop < 250 ? 1 : 0) * 0.18);
 
@@ -62,7 +64,7 @@ export function analyzeBehavior(payload) {
 
   const behaviorSignals = {
     shortBounce: durationMs < 12000 && interactionEvents.length < 8,
-    heavyExploration: maxScrollTop > 500 && mouseMoves.length > 30,
+    heavyExploration: maxScrollTop > 500 && (viewStates.length >= 3 || mouseMoves.length > 30),
     formIntent: inputs.length >= 4,
     completion: completionScore > 0,
     hesitation: inputs.length >= 8 && completionScore === 0,

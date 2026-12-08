@@ -3,81 +3,86 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Session Replay Viewer</title>
+    <title>세션 리플레이 · ON Bank</title>
     <link rel="stylesheet" href="/web/replay-viewer/styles.css" />
     <link rel="stylesheet" href="/web/replay-viewer/detail-flow.css" />
   </head>
   <body>
     <main class="viewer-layout session-drawer-closed">
       <header class="viewer-topbar">
-        <button id="session-drawer-toggle" class="drawer-trigger" type="button" aria-expanded="false" aria-controls="session-sidebar">
-          <span aria-hidden="true">☰</span>
-          세션 목록
-        </button>
-        <div class="viewer-title">
-          <p class="eyebrow">Session Replay</p>
-          <h1>Replay Viewer</h1>
+        <div class="studio-nav">
+          <a class="studio-brand" href="/test-ui" aria-label="ON Bank 실습 홈"><i aria-hidden="true"></i>ON Bank</a>
+          <span class="studio-location">세션 리플레이</span>
+          <a class="topbar-link" href="/test-ui">실습 화면 열기 <span aria-hidden="true">↗</span></a>
         </div>
-        <a class="topbar-link" href="/test-ui">Test UI</a>
       </header>
 
-      <button id="session-drawer-backdrop" class="session-drawer-backdrop" type="button" aria-label="Close sessions" hidden></button>
-
-      <aside id="session-sidebar" class="session-sidebar" aria-label="저장된 세션">
+      <button id="session-drawer-backdrop" class="session-drawer-backdrop" type="button" aria-label="세션 목록 닫기" tabindex="-1" hidden></button>
+      <aside id="session-sidebar" class="session-sidebar" role="dialog" aria-modal="true" aria-labelledby="library-heading" inert>
         <div class="sidebar-header">
-          <div>
-            <p class="eyebrow">Saved Sessions</p>
-            <h1>Replay Viewer</h1>
-          </div>
-          <div class="sidebar-actions">
-            <a href="/test-ui">Test UI</a>
-            <button id="refresh-sessions">새로고침</button>
-            <button id="delete-all-sessions" class="danger-action" disabled>전체 삭제</button>
-            <button id="session-drawer-close" class="drawer-close" type="button" aria-label="Close sessions">×</button>
-          </div>
+          <h2 id="library-heading">세션 목록</h2>
+          <button id="session-drawer-close" class="drawer-close" type="button" aria-label="세션 목록 닫기">×</button>
         </div>
+        <label class="library-search"><span>세션 검색</span><input id="session-search" type="search" placeholder="세션 이름, ID 또는 주소" autocomplete="off"></label>
+        <div class="library-tools"><span id="library-count"></span><button id="refresh-sessions" type="button">새로고침</button></div>
         <div id="session-list" class="session-list"></div>
+        <footer class="library-footer"><button id="more-sessions" type="button" hidden>이전 세션 더 보기</button><button id="delete-all-sessions" class="danger-action" disabled>전체 세션 삭제</button></footer>
       </aside>
 
       <section class="replay-workspace">
-        <section id="workflow-overview-root" class="workflow-overview" aria-label="업무 진행 사항"></section>
+        <header class="workspace-heading">
+          <div><h1 id="selected-title">세션 리플레이</h1><p id="selected-meta">기록한 화면과 고객 행동을 함께 확인하세요.</p></div>
+          <button id="session-drawer-toggle" class="drawer-trigger" type="button" aria-expanded="false" aria-controls="session-sidebar"><i aria-hidden="true"></i>세션 목록</button>
+        </header>
+        <dl id="selected-badges" class="session-summary" aria-label="세션 요약"></dl>
+
         <div class="viewer-columns">
-        <section class="replay-card" aria-label="Session replay playback">
-          <div class="replay-card-head">
-            <div class="replay-title-block">
-              <p class="eyebrow">01 · SESSION REPLAY</p>
-              <h2 id="selected-title">세션을 선택하세요</h2>
-              <p id="selected-meta" hidden></p>
-              <div id="selected-badges" class="selected-badges" hidden></div>
+          <section class="replay-card" aria-label="세션 재생">
+            <div class="player-heading"><h2>녹화 화면</h2>
+              <div class="player-options">
+                <button id="mutation-toggle" type="button" aria-pressed="false" title="녹화한 화면 요소의 변경 사항을 재생에 반영" disabled>화면 변경 반영</button>
+                <button id="expand-player" type="button" aria-pressed="false" disabled><span aria-hidden="true">⛶</span> 확대</button>
+              </div>
             </div>
-            <div class="control-row replay-corner-controls">
-              <button id="mutation-toggle" type="button" aria-pressed="false">Mutation OFF</button>
-              <button id="play-replay" type="button" aria-pressed="false" disabled>Play ON</button>
+            <div class="player-stage">
+              <div class="replay-frame-shell"><iframe id="replay-frame" title="세션 녹화 화면"></iframe></div>
+              <div id="player-placeholder">
+                <i class="empty-screen-icon" aria-hidden="true"></i>
+                <strong id="placeholder-title">세션 불러오는 중</strong>
+                <p id="placeholder-text">저장된 기록을 확인하고 있어요.</p>
+                <a id="record-link" href="/test-ui" hidden>실습 화면에서 기록하기 ↗</a>
+                <button id="retry-sessions" type="button" hidden>다시 불러오기</button>
+              </div>
             </div>
-          </div>
-          <div class="replay-timeline">
-            <select id="speed-select" aria-label="Replay speed">
-              <option value="0.5">0.5x</option>
-              <option value="1" selected>1x</option>
-              <option value="2">2x</option>
-              <option value="4">4x</option>
-            </select>
-            <button id="pause-replay" disabled type="button" hidden>일시정지</button>
-            <button id="stop-replay" disabled type="button" hidden>Stop</button>
-            <input id="replay-position" type="range" min="0" max="1" value="0" aria-label="리플레이 재생 위치" disabled />
-            <output id="replay-time">0:00 / 0:00</output>
-          </div>
-          <div id="viewer-status" class="status-line" role="status">Idle</div>
-          <div class="replay-frame-shell">
-            <iframe id="replay-frame" title="Replay frame"></iframe>
-          </div>
-        </section>
-        <section class="criteria-panel" aria-label="분석 조건 및 로그 수집 구조">
+            <div class="player-controls">
+              <button id="play-replay" type="button" aria-pressed="false" disabled>재생</button>
+              <button id="stop-replay" type="button" title="처음으로" aria-label="처음으로" disabled>↺</button>
+              <input id="replay-position" type="range" min="0" max="1" value="0" step="1" aria-label="리플레이 재생 위치" disabled>
+              <output id="replay-time">0:00 / 0:00</output>
+              <select id="speed-select" aria-label="재생 속도"><option value="0.5">0.5배</option><option value="1" selected>1배</option><option value="2">2배</option><option value="4">4배</option></select>
+            </div>
+            <p id="viewer-status" class="status-line" role="status">세션 목록을 불러오는 중…</p>
+          </section>
+
+          <section class="inspector" aria-label="세션 탐색">
+            <div class="inspector-tabs" role="tablist" aria-label="세션 도구">
+              <button type="button" id="tab-log" role="tab" aria-selected="true" aria-controls="log-panel">행동 로그</button>
+              <button type="button" id="tab-criteria" role="tab" aria-selected="false" aria-controls="criteria-panel" tabindex="-1">분석 조건</button>
+              <button type="button" id="tab-result" role="tab" aria-selected="false" aria-controls="result-panel" tabindex="-1">분석 결과</button>
+            </div>
+            <section id="log-panel" class="log-panel" role="tabpanel" aria-labelledby="tab-log">
+              <div class="log-head"><h2>행동 타임라인</h2><label><span class="sr-only">행동 유형</span><select id="event-filter" disabled><option value="">전체 유형</option></select></label></div>
+              <p class="log-guide">행동을 선택하면 녹화 화면이 그 시점으로 이동해요.</p>
+              <p id="log-empty">세션을 선택하면 행동이 표시돼요.</p>
+              <ol id="event-timeline" aria-label="시간순 행동 로그"></ol>
+              <div class="log-footer"><span id="log-count">행동 0건</span><div id="log-pages" hidden><button type="button" id="log-prev" aria-label="이전 로그 페이지">‹</button><span id="log-page"></span><button type="button" id="log-next" aria-label="다음 로그 페이지">›</button></div></div>
+              <details id="event-detail" hidden><summary>선택한 로그의 수집 필드</summary><dl></dl></details>
+            </section>
+        <section id="criteria-panel" class="criteria-panel" role="tabpanel" aria-labelledby="tab-criteria" hidden>
           <div id="detail-analysis-root"></div>
         </section>
-        <section class="insight-card" aria-label="분석 결과">
+        <section id="result-panel" class="insight-card" role="tabpanel" aria-labelledby="tab-result" hidden>
           <div class="insight-main">
-            <p class="eyebrow">03 · ANALYSIS RESULT</p>
             <h2 id="insight-title">고객 행동 유형 분석</h2>
             <p id="insight-summary">세션을 선택하면 행동 요약을 만들고, LLM으로 고객 유형을 해석할 수 있습니다.</p>
           </div>
@@ -114,7 +119,9 @@
           </div>
         </section>
 
+          </section>
         </div>
+        <section id="workflow-overview-root" class="workflow-overview" aria-label="분석 진행 상황"></section>
       </section>
     </main>
 

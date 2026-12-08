@@ -33,29 +33,52 @@ try {
   await page.waitForTimeout(700); // Longer than the first recorded event: autoplay would have advanced.
   assert.equal(await page.locator('#replay-position').inputValue(), '0');
   assert.equal(await page.locator('#play-replay').getAttribute('aria-pressed'), 'false');
-  await page.getByRole('button', { name: 'Play ON', exact: true }).click();
+  await page.getByRole('button', { name: '재생', exact: true }).click();
   await expect.poll(async () => Number(await page.locator('#replay-position').inputValue())).toBeGreaterThan(0);
-  await page.getByRole('button', { name: 'Play OFF', exact: true }).click();
+  await page.getByRole('button', { name: '일시정지', exact: true }).click();
   const pausedAt = await page.locator('#replay-position').inputValue();
   await page.waitForTimeout(700);
   assert.equal(await page.locator('#replay-position').inputValue(), pausedAt);
-  await page.getByRole('button', { name: 'Play ON', exact: true }).click();
+  await page.getByRole('button', { name: '재생', exact: true }).click();
   await expect.poll(async () => Number(await page.locator('#replay-position').inputValue())).toBeGreaterThan(Number(pausedAt));
-  await page.getByRole('button', { name: 'Play OFF', exact: true }).click();
-  await page.getByRole('heading', { name: '업무 진행 사항', exact: true }).waitFor();
-  assert.equal(await page.locator('#selected-meta').isVisible(), false);
-  assert.equal(await page.locator('#selected-badges').isVisible(), false);
+  await page.getByRole('button', { name: '일시정지', exact: true }).click();
+  await page.getByRole('heading', { name: '분석 진행 상황', exact: true }).waitFor();
+  await expect(page.locator('#selected-badges')).toContainText('7건');
+  await expect(page.locator('#selected-meta')).toContainText('저장 완료');
   await assertReplayFits();
-  assert.equal(await page.evaluate(() => document.getElementById('replay-frame').clientWidth), 1440, 'Recorded viewport must remain unchanged');
+  assert.equal(await page.locator('#replay-frame').evaluate(frame => frame.clientWidth), 1440);
+  const player = await page.locator('.replay-card').boundingBox();
+  const log = await page.locator('.inspector').boundingBox();
+  assert.ok(player.x + player.width < log.x && player.y === log.y, 'Recording and log are side by side');
 
-  const boxes = await page.evaluate(() => ['.workflow-overview', '.replay-card', '.criteria-panel', '.insight-card'].map(selector => {
-    const r = document.querySelector(selector).getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, bottom: r.bottom };
-  }));
-  assert.ok(boxes[0].bottom <= boxes[1].y && boxes[1].right < boxes[2].x && boxes[2].right < boxes[3].x);
-  assert.equal(boxes[1].y, boxes[2].y); assert.equal(boxes[2].y, boxes[3].y);
+  await page.getByRole('button', {name:'세션 목록',exact:true}).click();
+  await page.getByRole('searchbox').fill('없는 세션 이름');
+  await expect(page.locator('#session-list')).toHaveText('검색어와 일치하는 세션이 없어요.');
+  await page.getByRole('searchbox').fill('detail-preview-1');
+  await expect(page.locator('.session-select')).toHaveCount(1);
+  await page.locator('.session-select').click();
+  await expect(page.locator('#selected-title')).toContainText('상품 비교 고객');
+  await page.getByRole('button', {name:'세션 목록',exact:true}).click();
+  await page.getByRole('searchbox').fill('상품몰 예적금');
+  await page.locator('.session-select').click();
+  await expect(page.locator('#viewer-status')).toHaveText('재생 준비 완료');
+  await page.getByLabel('행동 유형').selectOption('page');
+  await expect(page.locator('#event-timeline button')).toHaveCount(3);
+  await page.locator('#event-timeline button').nth(1).click();
+  await expect(page.locator('#replay-position')).toHaveValue('1600');
+  await expect(page.frameLocator('#replay-frame').locator('.screen.active')).toHaveAttribute('data-view','products');
+  await expect(page.locator('#event-detail')).toContainText('상품몰');
+  await page.getByRole('button', {name:'처음으로',exact:true}).click();
+  await expect(page.locator('#replay-position')).toHaveValue('0');
+  await page.getByLabel('행동 유형').selectOption('');
+  await page.locator('#expand-player').click();
+  await expect(page.locator('.replay-card')).toHaveClass(/expanded/);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.replay-card')).not.toHaveClass(/expanded/);
+  await page.screenshot({ path: `${screenshotDir}/default.png`, fullPage: false });
+  await page.getByRole('tab', {name:'분석 조건', exact:true}).click();
   await page.getByRole('region', { name: '선택한 세션 행동 요약', exact: true }).waitFor();
   assert.match(await page.locator('.single-session-analysis').innerText(), /상품몰 예적금 상담/);
-  await page.screenshot({ path: `${screenshotDir}/default.png`, fullPage: false });
   await details();
   await page.getByRole('dialog', { name: '조건에서 고객 이해까지' }).waitFor();
   await page.getByRole('button', { name: '분석 팝업 닫기' }).click();
@@ -120,6 +143,7 @@ try {
   await page.locator('.analysis-node.completed').nth(2).waitFor();
   await page.screenshot({ path: `${screenshotDir}/workflow-complete.png`, fullPage: false });
   await page.getByRole('button', { name: '분석 결과 보기', exact: true }).click();
+  await page.getByRole('tab', {name:'분석 조건', exact:true}).click();
   await page.getByRole('switch', { name: '상세 분석' }).uncheck();
   await page.getByRole('region', { name: '선택한 세션 행동 요약', exact: true }).waitFor();
   await expect(page.locator('#cohort-result')).toBeHidden();
@@ -136,6 +160,22 @@ try {
   await assertReplayFits();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   await page.screenshot({ path: `${screenshotDir}/mobile.png`, fullPage: true });
+  const replaySubmits = await page.evaluate(() => {
+    const doc = document.getElementById('replay-frame').contentDocument;
+    const form = doc.createElement('form');
+    const submit = doc.createElement('button');
+    form.append(submit);
+    doc.body.append(form);
+    const prevented = ['get', 'post', 'dialog'].map(method => {
+      submit.setAttribute('formmethod', method);
+      const event = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submit });
+      form.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+    form.remove();
+    return prevented;
+  });
+  assert.deepEqual(replaySubmits, [true, true, false], 'Replay keeps the recorded screen on form submission and supports dialog buttons');
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ passed: true, liveLlm, screenshots: screenshotDir }));
 } catch (error) {

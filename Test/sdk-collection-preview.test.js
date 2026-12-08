@@ -47,7 +47,24 @@ test('SDK preview preserves track payload and resolves another document correctl
   const preview = api.previewCollection({ eventType: 'click', target: document.querySelector('button') });
   assert.equal(preview.log.data.target, 'html > body > div > button');
   const view = api.previewCollection({ eventType: 'view_state', data: { screenName: 'products', activeSelector: '.screen[data-view="products"]' } });
-  assert.equal(view.log.data.eventType, 'view_state');
+  assert.equal(view.log.data.eventType, 'page');
   assert.equal(view.log.data.screenName, 'products');
   assert.equal(view.log.data.activeSelector, '.screen[data-view="products"]');
+});
+
+test('collection options expose five behavior types and accept old settings', () => {
+  const { api, document } = setup();
+  assert.deepEqual(Object.keys(api.getEnabledEvents()).sort(), ['click', 'input', 'page', 'pop', 'scroll']);
+  assert.equal(api.previewCollection({ target: document.querySelector('#join span') }).log.data.target, '#join');
+  assert.equal(api.previewCollection({ target: document.querySelector('section') }).collectible, false);
+  api.setEnabledEvents(['navigation', 'dialog', 'change']);
+  assert.equal(api.previewCollection({ eventType: 'page' }).collectible, true);
+  assert.equal(api.previewCollection({ eventType: 'dialog_close' }).log.data.action, 'close');
+  assert.equal(api.previewCollection({ eventType: 'change' }).log.data.eventType, 'input');
+  assert.equal(api.previewCollection({ eventType: 'submit' }).collectible, false);
+  assert.equal(api.previewCollection({ eventType: 'click', target: document.querySelector('#join') }).collectible, false);
+  api.setEnabledEvents([]);
+  for (const name of ['page', 'click', 'scroll', 'pop', 'input']) {
+    assert.equal(api.previewCollection({ eventType: name }).collectible, false);
+  }
 });

@@ -11,7 +11,8 @@
 - 태깅 SDK
   - `sdk/session-replay-sdk.js`
   - 원하는 순간부터 `Start`, `Stop`, `Save`
-  - click/input/change/submit/scroll/navigation/mutation 이벤트 선택 수집
+  - 페이지 방문 `page`, 버튼 클릭 `click`, 스크롤 `scroll`, 팝업 `pop`, 입력 `input`을 유형별로 선택해 수집
+  - 기록 시작과 화면 이동은 `page`로, 팝업 열기와 닫기는 `pop`의 `action` 값 `open`과 `close`로 구분합니다. 초기 화면과 DOM 변경은 재생용으로 저장하며 행동 건수에서 제외합니다.
 - 세션 저장 API
   - Express WAS 서버
   - SQLite 로컬 저장
